@@ -75,11 +75,47 @@ app.post('/link/token', async (req, res) => {
       user: { client_user_id: userId },
       client_name: 'Ballast',
       products: ['transactions'], // grants accounts + balances too
+      // Brokerages report activity through the separate `investments` product;
+      // `transactions` covers depository/credit/loan only, which is why a direct
+      // deposit into a brokerage shows a balance change but no transaction.
+      // "optional" so banks without investments still link cleanly.
+      optional_products: ['investments'],
       country_codes: ['US'],
       language: 'en',
       // Required when Link runs on Android. Must match app/app.json android.package
       // AND the Plaid dashboard "Allowed Android package names". Omitted if unset.
       android_package_name: process.env.ANDROID_PACKAGE_NAME || undefined,
+    });
+    res.json({ link_token: resp.data.link_token });
+  } catch (e) {
+    fail(res, e);
+  }
+});
+
+// 1b) Update-mode link_token: re-auth an EXISTING item in place. Passing an
+//     access_token (and no `products`) tells Plaid this is a repair, not a new
+//     connection — the item_id, account_ids, transaction_ids and cursor all
+//     survive, so nothing re-processes and no manual categorization is lost.
+//     It also doesn't consume another item against the Trial cap.
+//
+//     `accountSelection` reopens the bank's own account-picker — the fix for
+//     NO_ACCOUNTS, where the connection is authorized but shares no accounts.
+app.post('/link/token/update', async (req, res) => {
+  try {
+    const { item_id, accountSelection } = req.body ?? {};
+    if (!item_id) return res.status(400).json({ error: 'item_id required' });
+
+    const item = getItems().find((it) => it.item_id === item_id);
+    if (!item) return res.status(404).json({ error: 'unknown item_id' });
+
+    const resp = await plaid.linkTokenCreate({
+      user: { client_user_id: req.body?.userId || 'ballast-user' },
+      client_name: 'Ballast',
+      country_codes: ['US'],
+      language: 'en',
+      access_token: item.access_token, // update mode — never leaves the server
+      android_package_name: process.env.ANDROID_PACKAGE_NAME || undefined,
+      ...(accountSelection ? { update: { account_selection_enabled: true } } : {}),
     });
     res.json({ link_token: resp.data.link_token });
   } catch (e) {
@@ -99,32 +135,40 @@ app.post('/item/exchange', async (req, res) => {
     const access_token = ex.data.access_token;
     const item_id = ex.data.item_id;
 
-    // Resolve a friendly institution name for display.
+    // Resolve the institution id (stable) + friendly name (display).
     let institution = null;
+    let institution_id = null;
     try {
       const item = await plaid.itemGet({ access_token });
-      const instId = item.data.item.institution_id;
-      if (instId) {
+      institution_id = item.data.item.institution_id || null;
+      if (institution_id) {
         const i = await plaid.institutionsGetById({
-          institution_id: instId,
+          institution_id,
           country_codes: ['US'],
         });
         institution = i.data.institution.name;
       }
-    } catch { /* institution name is best-effort */ }
+    } catch { /* institution lookup is best-effort */ }
 
     // Re-auth of an already-linked institution: replace the old item instead of
     // duplicating its accounts. Free the old one on Plaid too (Trial 10-item cap).
-    if (institution) {
-      for (const it of getItems()) {
-        if (it.institution === institution && it.item_id !== item_id) {
-          try { await plaid.itemRemove({ access_token: it.access_token }); } catch { /* best-effort */ }
-          await removeItem(it.item_id);
-        }
+    // Match on institution_id — the display name can drift between Link sessions
+    // ("Capital One" vs "Capital One 360"), and a missed match both duplicates
+    // the accounts AND burns an item slot. Fall back to the name only for legacy
+    // items saved before institution_id was stored.
+    const sameInstitution = (it) =>
+      institution_id && it.institution_id
+        ? it.institution_id === institution_id
+        : !!institution && it.institution === institution;
+
+    for (const it of getItems()) {
+      if (it.item_id !== item_id && sameInstitution(it)) {
+        try { await plaid.itemRemove({ access_token: it.access_token }); } catch { /* already gone at Plaid */ }
+        await removeItem(it.item_id);
       }
     }
 
-    await saveItem({ item_id, access_token, institution, cursor: null });
+    await saveItem({ item_id, access_token, institution, institution_id, cursor: null });
     res.json({ item_id, institution });
   } catch (e) {
     fail(res, e);
@@ -133,10 +177,15 @@ app.post('/item/exchange', async (req, res) => {
 
 // 3) Current balances across every linked item -> the app saves these as
 //    synced accounts (source: 'plaid') alongside manual ones.
+// One broken item must not blank out every other bank. Each item is fetched
+// independently; failures come back as `errors` alongside whatever succeeded,
+// and `okItems` tells the app which items it may safely reconcile against.
 app.get('/accounts', async (_req, res) => {
-  try {
-    const accounts = [];
-    for (const item of getItems()) {
+  const accounts = [];
+  const errors = [];
+  const okItems = [];
+  for (const item of getItems()) {
+    try {
       // accountsGet returns balances too and is bundled with Transactions —
       // avoids the metered per-call Balance product ($0.10/call).
       const acc = await plaid.accountsGet({ access_token: item.access_token });
@@ -154,11 +203,12 @@ app.get('/accounts', async (_req, res) => {
           source: 'plaid',
         });
       }
+      okItems.push(item.item_id);
+    } catch (e) {
+      errors.push(itemError(item, e));
     }
-    res.json({ accounts });
-  } catch (e) {
-    fail(res, e);
   }
+  res.json({ accounts, errors, okItems });
 });
 
 // 4) Incremental transaction sync (cursor-based). Returns only what changed
@@ -181,9 +231,11 @@ function trimTxn(t) {
 }
 
 app.get('/transactions/sync', async (_req, res) => {
-  try {
-    const added = [], modified = [], removed = [];
-    for (const item of getItems()) {
+  const added = [], modified = [], removed = [], errors = [];
+  for (const item of getItems()) {
+    // Per-item isolation, same reasoning as /accounts: a dead item must not stop
+    // the healthy ones from advancing their cursors.
+    try {
       let cursor = item.cursor || undefined;
       let hasMore = true;
       while (hasMore) {
@@ -195,12 +247,113 @@ app.get('/transactions/sync', async (_req, res) => {
         hasMore = r.data.has_more;
       }
       await setCursor(item.item_id, cursor);
+    } catch (e) {
+      errors.push(itemError(item, e));
     }
-    res.json({ added, modified, removed });
-  } catch (e) {
-    fail(res, e);
   }
+  res.json({ added, modified, removed, errors });
 });
+
+// 5) Brokerage activity. Separate product, separate endpoint, and date-ranged
+//    rather than cursor-based — so it re-fetches a rolling window each time.
+//    Ids are stable, so re-applying the same window is idempotent upstream.
+//
+//    Shaped into the same record as /transactions/sync so the app stores both
+//    through one path. Cash in/out is reported as a transfer: it's real movement
+//    worth seeing in the feed, but it is not discretionary spending and must
+//    never land in a budget envelope.
+const INVESTMENT_WINDOW_DAYS = 90;
+
+function trimInvestmentTxn(t) {
+  const isCash = t.type === 'cash';
+  // Plaid signs investment amounts like transactions: positive = cash debited.
+  const pfc = isCash ? (t.amount < 0 ? 'TRANSFER_IN' : 'TRANSFER_OUT') : 'TRANSFER_OUT';
+  return {
+    id: t.investment_transaction_id,
+    account_id: t.account_id,
+    name: t.name,
+    merchant: t.name,
+    amount: t.amount,
+    date: t.date,
+    pending: false,
+    pending_transaction_id: null,
+    pfc,
+    pfc_detailed: [t.type, t.subtype].filter(Boolean).join('_').toUpperCase() || null,
+  };
+}
+
+app.get('/investments/transactions', async (_req, res) => {
+  const end = new Date();
+  const start = new Date(end);
+  start.setDate(start.getDate() - INVESTMENT_WINDOW_DAYS);
+  const ymd = (d) => d.toISOString().slice(0, 10);
+
+  const added = [], errors = [];
+  for (const item of getItems()) {
+    try {
+      let offset = 0, total = Infinity;
+      while (offset < total) {
+        const r = await plaid.investmentsTransactionsGet({
+          access_token: item.access_token,
+          start_date: ymd(start),
+          end_date: ymd(end),
+          options: { count: 500, offset },
+        });
+        total = r.data.total_investment_transactions;
+        const batch = r.data.investment_transactions;
+        added.push(...batch.map(trimInvestmentTxn));
+        if (batch.length === 0) break; // defensive: never spin on an empty page
+        offset += batch.length;
+      }
+    } catch (e) {
+      const code = e?.response?.data?.error_code;
+      // All expected, none actionable:
+      //   NO_INVESTMENT_ACCOUNTS / PRODUCTS_NOT_SUPPORTED / INVALID_PRODUCT
+      //     — a card or checking-only bank, which will never have brokerage data.
+      //   ADDITIONAL_CONSENT_REQUIRED
+      //     — item linked before `investments` was requested. It starts working
+      //       on the next re-link; nagging about it in the meantime is noise,
+      //       and it fires for every non-brokerage bank regardless.
+      //   PRODUCT_NOT_READY — still initializing right after a link.
+      if (
+        code === 'NO_INVESTMENT_ACCOUNTS' || code === 'PRODUCTS_NOT_SUPPORTED' ||
+        code === 'INVALID_PRODUCT' || code === 'ADDITIONAL_CONSENT_REQUIRED' ||
+        code === 'PRODUCT_NOT_READY'
+      ) continue;
+      errors.push(itemError(item, e));
+    }
+  }
+  res.json({ added, modified: [], removed: [], errors });
+});
+
+// Plaid error codes that only the user can clear, by re-running Link for that
+// institution. Anything else (institution down, rate limit, Plaid 5xx) is
+// transient and resolves on its own, so the app shouldn't nag about it.
+const NEEDS_RELINK = new Set([
+  'ITEM_LOGIN_REQUIRED',
+  'PENDING_EXPIRATION',
+  'PENDING_DISCONNECT',
+  'ITEM_NOT_FOUND',
+  'INVALID_ACCESS_TOKEN',
+  'ACCESS_NOT_GRANTED',
+  'NO_ACCOUNTS',
+  'ITEM_NOT_SUPPORTED',
+  'INSTITUTION_NO_LONGER_SUPPORTED',
+]);
+
+/** Shape one item's failure for the app. Never includes the access_token. */
+function itemError(item, e) {
+  const d = e?.response?.data;
+  const code = d?.error_code || 'UNKNOWN';
+  console.error(`item ${item.item_id} (${item.institution ?? '?'}) failed:`, code, d?.error_message || e.message);
+  return {
+    item_id: item.item_id,
+    institution: item.institution ?? null,
+    code,
+    message: d?.error_message || e.message,
+    needsRelink: NEEDS_RELINK.has(code),
+  };
+}
 
 // Plaid returns rich error bodies — surface the useful bits (to the
 // authenticated caller only; every route above sits behind the guard).
