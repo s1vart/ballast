@@ -247,11 +247,25 @@ function trimTxn(t) {
   };
 }
 
+// Cursors advance ONLY on an explicit commit from the client.
+//
+// Previously the cursor was persisted the moment a delta was fetched. Plaid
+// never resends a consumed delta, so any delta the app then failed to store —
+// a crash, a dropped connection, a DB error — was lost permanently. That is not
+// hypothetical: a SQLite transaction bug silently discarded several, and the
+// casualty was a pending Amazon authorisation whose removal never arrived,
+// leaving a phantom charge pinned in the app for eighteen days.
+//
+// Now the response carries `cursors`, the client stores the data first, then
+// POSTs them back to /transactions/commit. A delta that fails to store is
+// simply re-delivered next time. Re-delivery is safe because every write is an
+// idempotent upsert keyed by transaction id.
 app.get('/transactions/sync', async (_req, res) => {
   const added = [], modified = [], removed = [], errors = [];
+  const cursors = {};
   for (const item of getItems()) {
     // Per-item isolation, same reasoning as /accounts: a dead item must not stop
-    // the healthy ones from advancing their cursors.
+    // the healthy ones from syncing.
     try {
       let cursor = item.cursor || undefined;
       let hasMore = true;
@@ -263,12 +277,28 @@ app.get('/transactions/sync', async (_req, res) => {
         cursor = r.data.next_cursor;
         hasMore = r.data.has_more;
       }
-      await setCursor(item.item_id, cursor);
+      if (cursor) cursors[item.item_id] = cursor;
     } catch (e) {
       errors.push(itemError(item, e));
     }
   }
-  res.json({ added, modified, removed, errors });
+  res.json({ added, modified, removed, errors, cursors });
+});
+
+// Client confirms it has durably stored the delta; only now is it safe to
+// forget it. Unknown item_ids are ignored rather than erroring — an item
+// removed between sync and commit is not a failure.
+app.post('/transactions/commit', async (req, res) => {
+  const cursors = req.body?.cursors;
+  if (!cursors || typeof cursors !== 'object') return res.status(400).json({ error: 'cursors required' });
+  const known = new Set(getItems().map((i) => i.item_id));
+  let committed = 0;
+  for (const [itemId, cursor] of Object.entries(cursors)) {
+    if (!known.has(itemId) || typeof cursor !== 'string') continue;
+    await setCursor(itemId, cursor);
+    committed++;
+  }
+  res.json({ committed });
 });
 
 // 5) Brokerage activity. Separate product, separate endpoint, and date-ranged
