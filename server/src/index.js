@@ -184,7 +184,24 @@ app.get('/accounts', async (_req, res) => {
   const accounts = [];
   const errors = [];
   const okItems = [];
+  const items = [];
   for (const item of getItems()) {
+    // Freshness per institution. accountsGet happily serves cached balances
+    // when a bank's background refresh is failing, so "no error" does NOT mean
+    // "current" — an OAuth institution can go days without updating while
+    // reporting nothing wrong. itemGet is unmetered, so this is cheap.
+    try {
+      const st = (await plaid.itemGet({ access_token: item.access_token })).data.status ?? {};
+      items.push({
+        item_id: item.item_id,
+        institution: item.institution ?? null,
+        lastUpdate: st.transactions?.last_successful_update ?? null,
+        lastFailed: st.transactions?.last_failed_update ?? null,
+      });
+    } catch {
+      items.push({ item_id: item.item_id, institution: item.institution ?? null, lastUpdate: null, lastFailed: null });
+    }
+
     try {
       // accountsGet returns balances too and is bundled with Transactions —
       // avoids the metered per-call Balance product ($0.10/call).
@@ -208,7 +225,7 @@ app.get('/accounts', async (_req, res) => {
       errors.push(itemError(item, e));
     }
   }
-  res.json({ accounts, errors, okItems });
+  res.json({ accounts, errors, okItems, items });
 });
 
 // 4) Incremental transaction sync (cursor-based). Returns only what changed
@@ -295,6 +312,12 @@ app.get('/investments/transactions', async (_req, res) => {
   const added = [], errors = [];
   for (const item of getItems()) {
     try {
+      // Skip items with no investment accounts. Asking a depository-only bank
+      // for brokerage activity is a guaranteed failure, and hammering an
+      // already-degraded institution with pointless calls helps nobody.
+      const accts = (await plaid.accountsGet({ access_token: item.access_token })).data.accounts;
+      if (!accts.some((a) => a.type === 'investment' || a.type === 'brokerage')) continue;
+
       let offset = 0, total = Infinity;
       while (offset < total) {
         const r = await plaid.investmentsTransactionsGet({
