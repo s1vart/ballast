@@ -265,9 +265,13 @@ app.get('/transactions/sync', async (_req, res) => {
 const INVESTMENT_WINDOW_DAYS = 90;
 
 function trimInvestmentTxn(t) {
-  const isCash = t.type === 'cash';
-  // Plaid signs investment amounts like transactions: positive = cash debited.
-  const pfc = isCash ? (t.amount < 0 ? 'TRANSFER_IN' : 'TRANSFER_OUT') : 'TRANSFER_OUT';
+  // Plaid signs investment amounts like transactions: positive = cash debited,
+  // negative = cash credited. Direction decides the category for EVERY type —
+  // an incoming ACH deposit is reported by Robinhood as a transfer, not a
+  // "cash" type, and hardcoding TRANSFER_OUT for non-cash types labelled it an
+  // outgoing move. The app then treated a real payroll deposit as an internal
+  // transfer and dropped it from take-home entirely.
+  const pfc = t.amount < 0 ? 'TRANSFER_IN' : 'TRANSFER_OUT';
   return {
     id: t.investment_transaction_id,
     account_id: t.account_id,
