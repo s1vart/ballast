@@ -20,13 +20,54 @@ async function req(path: string, init?: RequestInit) {
 export const getLinkToken = (userId: string): Promise<string> =>
   req('/link/token', { method: 'POST', body: JSON.stringify({ userId }) }).then((r) => r.link_token);
 
+/** Update-mode token: repairs an existing item in place (see server route). */
+export const getUpdateLinkToken = (item_id: string, accountSelection: boolean): Promise<string> =>
+  req('/link/token/update', {
+    method: 'POST',
+    body: JSON.stringify({ item_id, accountSelection }),
+  }).then((r) => r.link_token);
+
 export const exchangePublicToken = (
   public_token: string
 ): Promise<{ item_id: string; institution: string | null }> =>
   req('/item/exchange', { method: 'POST', body: JSON.stringify({ public_token }) });
 
-export const fetchPlaidAccounts = (): Promise<PlaidAccount[]> =>
-  req('/accounts').then((r) => r.accounts);
+/** One linked institution that failed to sync. `needsRelink` = only the user can
+ *  clear it (re-run Plaid Link); anything else is transient. */
+export interface SyncError {
+  item_id: string;
+  institution: string | null;
+  code: string;
+  message: string;
+  needsRelink: boolean;
+}
 
-export const fetchTxnSync = (): Promise<{ added: RawTxn[]; modified: RawTxn[]; removed: string[] }> =>
-  req('/transactions/sync');
+/** Per-institution freshness. `accountsGet` serves cached balances happily, so
+ *  "no error" does not mean "up to date" — an OAuth bank whose background
+ *  refresh is failing looks perfectly healthy while going stale for days. */
+export interface ItemStatus {
+  item_id: string;
+  institution: string | null;
+  lastUpdate: string | null; // ISO of the last SUCCESSFUL refresh
+  lastFailed: string | null;
+}
+
+/** `okItems` = items that answered successfully. Accounts belonging to items NOT
+ *  in that list are absent because their fetch failed, not because they're gone —
+ *  reconciling against the full list would delete them. */
+export const fetchPlaidAccounts = (): Promise<{ accounts: PlaidAccount[]; errors: SyncError[]; okItems: string[]; items: ItemStatus[] }> =>
+  req('/accounts').then((r) => ({ accounts: r.accounts, errors: r.errors ?? [], okItems: r.okItems ?? [], items: r.items ?? [] }));
+
+/** `cursors` must be handed back via commitTxnSync once the delta is stored.
+ *  Until then the server keeps its old position and will re-deliver, so a
+ *  failed write costs a repeat rather than permanent data loss. */
+export const fetchTxnSync = (): Promise<{ added: RawTxn[]; modified: RawTxn[]; removed: string[]; errors: SyncError[]; cursors: Record<string, string> }> =>
+  req('/transactions/sync').then((r) => ({ ...r, errors: r.errors ?? [], cursors: r.cursors ?? {} }));
+
+export const commitTxnSync = (cursors: Record<string, string>): Promise<{ committed: number }> =>
+  req('/transactions/commit', { method: 'POST', body: JSON.stringify({ cursors }) });
+
+/** Brokerage activity — a separate Plaid product, so a separate call. Returns
+ *  the same delta shape, with a rolling window instead of a cursor. */
+export const fetchInvestmentTxns = (): Promise<{ added: RawTxn[]; modified: RawTxn[]; removed: string[]; errors: SyncError[] }> =>
+  req('/investments/transactions').then((r) => ({ ...r, errors: r.errors ?? [] }));

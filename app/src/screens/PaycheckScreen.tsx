@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, View, Text, StyleSheet, Animated, Easing, Pressable } from 'react-native';
-import { colors, radius, money } from '../theme';
+import { colors, fonts, radius, money } from '../theme';
 import { Card, Money, SectionHead, HBar, Swatch } from '../components/ui';
+import { projectableBills } from '../logic/finance';
 import { BottomSheet, Field, PrimaryButton, Chip, DangerButton } from '../components/sheets';
 import { useFeedback } from '../components/Feedback';
 import { useData } from '../data/DataContext';
+import { displayName } from '../types';
 import { Filing, FILING_LABEL, TAX_YEAR } from '../logic/tax';
 import { stateByCode, stateRateLabel } from '../logic/stateTax';
 import { StatePicker } from '../components/StatePicker';
@@ -36,9 +38,16 @@ const num = (s: string, fallback = 0) => {
 };
 
 export function PaycheckScreen() {
-  const { profile, tax, monthlyNetIncome, today, updateProfile, restartOnboarding } = useData();
+  const {
+    profile, tax, monthlyNetIncome, today, updateProfile, restartOnboarding, projection,
+    recurring, categories, savingsTransfer, goalContributionRows, goalContributions,
+    incomeEvents, payPattern, period, paycheckTotal, paycheckLegs, accounts, periodStartBalance, taxYear,
+    spentByCategory,
+  } = useData();
   const { toast, confirm } = useFeedback();
   const [editing, setEditing] = useState(false);
+  const [openBills, setOpenBills] = useState(false);
+  const [openOver, setOpenOver] = useState(false);
 
   if (!profile || !tax) {
     return (
@@ -52,6 +61,52 @@ export function PaycheckScreen() {
   const barPct = tax.targetToDate > 0 ? (tax.setAside / tax.targetToDate) * 100 : 0;
   const onTrack = tax.gap >= 0;
 
+  // Same inputs the projection itself uses — one source of truth, no more
+  // "different take-home on different screens".
+  const billRows = projectableBills(recurring, today.getMonth() + 1);
+  const bills = billRows.reduce((s, b) => s + b.amount, 0);
+  const variableBudget = categories.reduce((s, c) => s + c.monthlyLimit, 0);
+  // Envelopes ratchet the projection DOWN only. Under-spending frees nothing —
+  // the rest of the period can still spend the limit — but every dollar past a
+  // limit is already gone, so the ledger has to carry it or the projected
+  // balance stays optimistic for the whole period.
+  const overspentRows = categories
+    .map((c) => ({ id: c.id, label: c.name, amount: (spentByCategory[c.id] ?? 0) - c.monthlyLimit }))
+    .filter((r) => r.amount > 0)
+    .sort((a, b) => b.amount - a.amount);
+  const overspend = overspentRows.reduce((s, r) => s + r.amount, 0);
+  const lastDay = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+  const monthShort = MONTHS_SHORT[today.getMonth()];
+
+  // The ledger is a FULL-MONTH account: month-start balance + everything that
+  // happens during the month = where it ends. It used to mix frames — today's
+  // balance (which already contains this month's paychecks and paid bills) plus
+  // full-month flows — so mid-month the rows double-counted whatever had
+  // already happened and never summed to the projected balance.
+  //
+  // Income mirrors the projection's own choice exactly: detected pattern →
+  // this month's real paydays (possibly two, possibly none); no pattern → the
+  // profile's flat figure. Start-of-month is then derived from the projection,
+  // so the column sums to the bottom line by construction.
+  const incomeTotal = payPattern ? incomeEvents.reduce((s, e) => s + e.amount, 0) : monthlyNetIncome;
+  // Legs of the paycheck that landed somewhere other than checking.
+  const checkingAcct = accounts.find((a) => (a.subtype ?? '').includes('checking') && paycheckLegs.some((l) => l.accountId === a.id));
+  const directLegs = paycheckLegs.filter((l) => l.accountId !== (checkingAcct?.id ?? null));
+  // MEASURED opening balance, not one derived from the projection. Deriving it
+  // produced a "Start of August" that could read negative while the account had
+  // never been overdrawn, because it was algebra rather than a balance.
+  const goalOut = goalContributionRows.reduce((s, g) => s + g.amount, 0);
+  const startOfMonth = periodStartBalance ?? 0;
+  // Everything applied exactly once to a figure from before the period began.
+  const projectedEnd = startOfMonth + incomeTotal - bills - variableBudget - overspend - savingsTransfer - goalOut;
+  const incomeLabel = !payPattern
+    ? 'Take-home pay'
+    : incomeEvents.length === 0
+      ? 'Take-home (no payday this month)'
+      : incomeEvents.length > 1
+        ? `Take-home (${incomeEvents.length} paychecks)`
+        : 'Take-home pay';
+
   return (
     <>
       <ScrollView style={styles.root} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
@@ -59,9 +114,130 @@ export function PaycheckScreen() {
         <SectionHead title="Income" />
 
         <Card style={styles.heroCard}>
-          <Text style={styles.cardLabel}>Monthly take-home</Text>
-          <Money style={styles.hero}>{money(monthlyNetIncome)}</Money>
-          <Text style={styles.caption}>after estimated taxes</Text>
+          <Text style={styles.cardLabel}>Take-home this period</Text>
+          <Money style={styles.hero}>{money(paycheckTotal > 0 ? paycheckTotal : monthlyNetIncome)}</Money>
+          <Text style={styles.caption}>
+            {paycheckTotal > 0 ? 'actually deposited' : 'estimated, after taxes'}
+          </Text>
+          {/* Payroll can split across accounts — showing only the checking slice
+              understated take-home by the amount routed elsewhere. */}
+          {paycheckLegs.length > 1 ? (
+            <View style={styles.breakdown}>
+              {paycheckLegs.map((l, i) => {
+                const a = accounts.find((x) => x.id === l.accountId);
+                return (
+                  <View key={`${l.accountId}-${i}`} style={styles.breakRow}>
+                    <View style={styles.breakLeft}>
+                      <Swatch color={i === 0 ? colors.good : colors.blue} />
+                      <Text style={styles.breakLabel} numberOfLines={1}>{a ? displayName(a) : l.label}</Text>
+                    </View>
+                    <Money style={[styles.breakValue, { color: colors.good }]}>+{money(l.amount)}</Money>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+        </Card>
+
+        {/* ---------- Paycheck breakdown (end-of-month projection) ---------- */}
+        <SectionHead title="Paycheck breakdown" />
+        <Card style={styles.calc}>
+          <Text style={styles.calcLabel}>{`CHECKING ONLY · ${period.label.toUpperCase()}`}</Text>
+          <View style={styles.lrow}>
+            <Text style={styles.lrowLabel}>{`Start of ${period.label.split(' ')[0]}`}</Text>
+            <Money style={styles.lrowValue}>{money(startOfMonth)}</Money>
+          </View>
+          <View style={styles.lrow}>
+            <Text style={styles.lrowLabel}>{incomeLabel}</Text>
+            <Money style={[styles.lrowValue, { color: colors.good }]}>+{money(incomeTotal)}</Money>
+          </View>
+          {/* Payroll legs that never touch checking belong on the income card,
+              not in this column — but say where they went so the difference
+              between the two totals is explained rather than mysterious. */}
+          {directLegs.length > 0 ? (
+            <View style={styles.asideBox}>
+              <Text style={styles.asideLabel}>PAID STRAIGHT IN, BYPASSING CHECKING</Text>
+              {directLegs.map((l, i) => {
+                const a = accounts.find((x) => x.id === l.accountId);
+                return (
+                  <View key={`${l.accountId}-${i}`} style={styles.asideRow}>
+                    <Text style={styles.asideName} numberOfLines={1}>{a ? displayName(a) : l.label}</Text>
+                    <Money style={styles.asideAmt}>+{money(l.amount)}</Money>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+          {/* A bare "Recurring bills −$216" is opaque — the figure only earns
+              trust once you can open it and see the charges inside. */}
+          <ExpandRow
+            label="Recurring bills"
+            amount={bills}
+            count={billRows.length}
+            open={openBills}
+            onToggle={() => setOpenBills((v) => !v)}
+            asideLabel="WHAT MAKES THIS UP"
+          >
+            {billRows.map((b) => (
+              <View key={b.id} style={styles.asideRow}>
+                <Text style={styles.asideName} numberOfLines={1}>
+                  {b.name}
+                  <Text style={styles.asideDay}>{`  ${monthShort} ${b.dayOfMonth}`}</Text>
+                </Text>
+                <Money style={styles.asideCost}>{money(b.amount)}</Money>
+              </View>
+            ))}
+          </ExpandRow>
+          <View style={styles.lrow}>
+            <Text style={styles.lrowLabel}>Variable budget</Text>
+            <Money style={[styles.lrowValue, { color: colors.bad }]}>−{money(variableBudget)}</Money>
+          </View>
+          {/* Only the OVER side is booked. Coming in under budget is not money
+              back in the projection — the period isn't finished spending it. */}
+          {overspend > 0 ? (
+            <ExpandRow
+              label="Over budget so far"
+              amount={overspend}
+              count={overspentRows.length}
+              open={openOver}
+              onToggle={() => setOpenOver((v) => !v)}
+              asideLabel="ENVELOPES PAST THEIR LIMIT"
+              emphasize
+            >
+              {overspentRows.map((r) => (
+                <View key={r.id} style={styles.asideRow}>
+                  <Text style={styles.asideName} numberOfLines={1}>{r.label}</Text>
+                  <Money style={styles.asideCost}>{money(r.amount)}</Money>
+                </View>
+              ))}
+            </ExpandRow>
+          ) : null}
+          {goalContributionRows.map((g) => (
+            <View key={g.id} style={styles.lrow}>
+              <Text style={styles.lrowLabel} numberOfLines={1}>{g.label}</Text>
+              <Money style={[styles.lrowValue, { color: colors.bad }]}>−{money(g.amount)}</Money>
+            </View>
+          ))}
+          {savingsTransfer > 0 ? (
+            <View style={styles.lrow}>
+              <Text style={styles.lrowLabel}>Savings transfer</Text>
+              <Money style={[styles.lrowValue, { color: colors.bad }]}>−{money(savingsTransfer)}</Money>
+            </View>
+          ) : null}
+          {(() => {
+            const net = projectedEnd - startOfMonth; // whole period's net flow (+/-)
+            const up = net >= 0;
+            return (
+              <View style={[styles.lrow, styles.lrowNet]}>
+                <Text style={styles.netLabel}>Net this month</Text>
+                <Money style={[styles.netValue, { color: up ? colors.good : colors.bad }]}>{up ? '+' : '−'}{money(Math.abs(net))}</Money>
+              </View>
+            );
+          })()}
+          <View style={[styles.lrow, styles.lrowTotal]}>
+            <Text style={styles.totalLabel}>Projected balance</Text>
+            <Money style={styles.totalValue}>{money(projectedEnd)}</Money>
+          </View>
         </Card>
 
         {profile.hasW2 ? (
@@ -92,17 +268,24 @@ export function PaycheckScreen() {
         <SectionHead title={`Taxes · ${TAX_YEAR}`} action="Adjust" onAction={() => setEditing(true)} />
 
         <Card style={styles.heroCard}>
-          <Text style={styles.cardLabel}>Set aside for 1099 taxes</Text>
+          <Text style={styles.cardLabel}>Set aside for taxes</Text>
           <Money style={styles.hero}>{money(tax.annualTax)}</Money>
           <Text style={styles.caption}>
-            {tax.overridden ? 'manual override' : `${rate}% of 1099 income — estimate`}
+            {tax.overridden
+              ? 'manual override'
+              : taxYear && taxYear.balance < 0
+                ? 'nothing to reserve — you’re over-withheld'
+                : 'what’s left after payroll withholding'}
           </Text>
 
-          {!tax.overridden ? (
+          {/* The by-type breakdown lives in the reconciliation card below; only
+              show what makes up THIS number, which is the shortfall after
+              withholding rather than the whole 1099 bill. */}
+          {!tax.overridden && taxYear ? (
             <View style={styles.breakdown}>
-              <BreakRow color={colors.bad} label="Self-employment tax" value={tax.estimate.seTax} />
-              <BreakRow color={colors.indigo} label="Federal income tax" value={tax.estimate.federalOn1099} />
-              <BreakRow color={colors.blue} label="State" value={tax.estimate.stateOn1099} />
+              <BreakRow color={colors.bad} label="Self-employment tax" value={taxYear.selfEmployed.seTax} />
+              <BreakRow color={colors.indigo} label="Income tax owed" value={taxYear.combined.federalOwed + taxYear.combined.stateOwed} />
+              <BreakRow color={colors.good} label="Already withheld" value={-taxYear.combined.totalWithheld} />
             </View>
           ) : null}
 
@@ -127,6 +310,44 @@ export function PaycheckScreen() {
             </Text>
           </View>
         </Card>
+
+        {taxYear ? (
+          <Card style={styles.calc}>
+            <Text style={styles.calcLabel}>{`TAX YEAR ${TAX_YEAR} · WHERE YOU STAND`}</Text>
+
+            <Text style={styles.taxGroup}>W2 WAGES</Text>
+            <TaxRow label={`Gross (${profile.hasW2 ? 13 - profile.w2StartMonth : 0} months)`} value={taxYear.w2.gross} />
+            <TaxRow label="Federal withheld" value={-taxYear.w2.federalWithheld} good />
+            {taxYear.w2.stateWithheld > 0 ? <TaxRow label="State withheld" value={-taxYear.w2.stateWithheld} good /> : null}
+            <TaxRow label="FICA withheld (exact, not reconciled)" value={-taxYear.w2.ficaWithheld} muted />
+
+            <Text style={styles.taxGroup}>SELF-EMPLOYED</Text>
+            <TaxRow label="1099 net income" value={taxYear.selfEmployed.net} />
+            <TaxRow label="Self-employment tax" value={taxYear.selfEmployed.seTax} />
+
+            <Text style={styles.taxGroup}>TOTAL FOR THE YEAR</Text>
+            <TaxRow label="Federal income tax (both)" value={taxYear.combined.federalOwed} />
+            {taxYear.combined.stateOwed > 0 ? <TaxRow label="State tax (both)" value={taxYear.combined.stateOwed} /> : null}
+            <TaxRow label="Self-employment tax" value={taxYear.selfEmployed.seTax} />
+            <View style={[styles.lrow, styles.lrowNet]}>
+              <Text style={styles.netLabel}>Owed</Text>
+              <Money style={styles.netValue}>{money(taxYear.combined.totalOwed)}</Money>
+            </View>
+            <View style={styles.lrow}>
+              <Text style={styles.lrowLabel}>Already withheld</Text>
+              <Money style={[styles.lrowValue, { color: colors.good }]}>−{money(taxYear.combined.totalWithheld)}</Money>
+            </View>
+            <View style={[styles.lrow, styles.lrowTotal]}>
+              <Text style={styles.totalLabel}>{taxYear.balance >= 0 ? 'Still to pay' : 'Expected refund'}</Text>
+              <Money style={[styles.totalValue, { color: taxYear.balance >= 0 ? colors.bad : colors.good }]}>
+                {money(Math.abs(taxYear.balance))}
+              </Money>
+            </View>
+            <Text style={styles.caption}>
+              {`Payroll withholds as if you earn ${money(profile.w2MonthlyGross * 12)}/yr, but you'll earn ${money(taxYear.w2.gross)} in wages this year — so some of the ${money(taxYear.w2.federalWithheld)} withheld already covers your 1099 bill.`}
+            </Text>
+          </Card>
+        ) : null}
 
         <Text style={styles.disclaimer}>Estimates for tax year {TAX_YEAR}. Not tax advice.</Text>
       </ScrollView>
@@ -157,6 +378,56 @@ export function PaycheckScreen() {
   );
 }
 
+/**
+ * A ledger line that opens to show what it's made of. Collapsed it reads exactly
+ * like a plain row plus an item count, so the column still scans as a column.
+ */
+function ExpandRow({
+  label, amount, count, open, onToggle, asideLabel, emphasize, children,
+}: {
+  label: string;
+  amount: number;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  asideLabel: string;
+  emphasize?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <>
+      <Pressable onPress={onToggle} style={({ pressed }) => pressed && styles.pressedDim}>
+        <View style={styles.lrow}>
+          <View style={styles.lrowLeft}>
+            <Text style={[styles.lrowLabel, emphasize && styles.lrowLabelWarn]} numberOfLines={1}>{label}</Text>
+            <Text style={styles.rowCaret}>{open ? '▾' : `▸ ${count}`}</Text>
+          </View>
+          <Money style={[styles.lrowValue, { color: colors.bad }]}>−{money(amount)}</Money>
+        </View>
+      </Pressable>
+      {open ? (
+        <View style={styles.asideBox}>
+          <Text style={styles.asideLabel}>{asideLabel}</Text>
+          {children}
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+/** One line of the tax reconciliation. Negative = money already paid in. */
+function TaxRow({ label, value, good, muted }: { label: string; value: number; good?: boolean; muted?: boolean }) {
+  const negative = value < 0;
+  return (
+    <View style={styles.lrow}>
+      <Text style={[styles.lrowLabel, muted && { color: colors.faint }]} numberOfLines={1}>{label}</Text>
+      <Money style={[styles.lrowValue, { color: muted ? colors.faint : good ? colors.good : colors.ink }]}>
+        {negative ? '−' : ''}{money(Math.abs(value))}
+      </Money>
+    </View>
+  );
+}
+
 /** Swatch + label + right-aligned money, used in the tax breakdown. */
 function BreakRow({ color, label, value }: { color: string; label: string; value: number }) {
   return (
@@ -165,7 +436,9 @@ function BreakRow({ color, label, value }: { color: string; label: string; value
         <Swatch color={color} />
         <Text style={styles.breakLabel}>{label}</Text>
       </View>
-      <Money style={styles.breakValue}>{money(value)}</Money>
+      <Money style={[styles.breakValue, { color: value < 0 ? colors.good : colors.ink }]}>
+        {value < 0 ? '−' : ''}{money(Math.abs(value))}
+      </Money>
     </View>
   );
 }
@@ -384,7 +657,23 @@ const styles = StyleSheet.create({
   caption: { fontSize: 12, color: colors.inkSoft, fontWeight: '500', marginTop: 4 },
 
   heroCard: { paddingHorizontal: 17, paddingTop: 16, paddingBottom: 18 },
-  hero: { fontSize: 38, fontWeight: '800', letterSpacing: -1.3, color: colors.ink, marginTop: 8 },
+  hero: { fontSize: 38, fontFamily: fonts.serif, letterSpacing: -1.2, color: colors.ink, marginTop: 8 },
+
+  // paycheck breakdown ledger
+  calc: { paddingVertical: 15, paddingHorizontal: 16 },
+  calcLabel: { fontSize: 9.5, fontFamily: fonts.mono, letterSpacing: 1.3, color: colors.inkSoft, marginBottom: 10 },
+  lrow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 8.5, gap: 12 },
+  lrowLabel: { fontSize: 14.5, fontWeight: '500', color: colors.inkMid, flexShrink: 1 },
+  lrowLabelWarn: { color: colors.bad, fontWeight: '700' },
+  lrowLeft: { flexDirection: 'row', alignItems: 'center', gap: 7, flexShrink: 1 },
+  rowCaret: { fontSize: 10.5, fontFamily: fonts.mono, color: colors.faint, letterSpacing: 0.5 },
+  lrowValue: { fontSize: 15, fontFamily: fonts.serif, letterSpacing: -0.2, color: colors.ink, fontVariant: ['tabular-nums'] },
+  lrowNet: { borderTopWidth: 1, borderTopColor: colors.lineSoft, marginTop: 6, paddingTop: 12 },
+  netLabel: { fontSize: 14.5, fontWeight: '700', color: colors.inkMid },
+  netValue: { fontSize: 16, fontFamily: fonts.serif, letterSpacing: -0.3, fontVariant: ['tabular-nums'] },
+  lrowTotal: { borderTopWidth: 1, borderTopColor: colors.line, marginTop: 4, paddingTop: 12 },
+  totalLabel: { fontSize: 16, fontFamily: fonts.serif, color: colors.ink },
+  totalValue: { fontSize: 20, fontFamily: fonts.serif, color: colors.ink },
 
   rowCard: { paddingHorizontal: 17, paddingVertical: 14, marginTop: 11 },
   rowTop: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between' },
@@ -410,6 +699,14 @@ const styles = StyleSheet.create({
   },
   cadence: { fontSize: 12.5, fontWeight: '600', color: colors.green },
 
+  taxGroup: { fontSize: 9.5, fontFamily: fonts.mono, letterSpacing: 1.2, color: colors.faint, marginTop: 14, marginBottom: 2 },
+  asideBox: { marginTop: 8, marginBottom: 2, paddingVertical: 9, paddingHorizontal: 11, backgroundColor: colors.ground, borderRadius: 10 },
+  asideLabel: { fontSize: 9, fontFamily: fonts.mono, letterSpacing: 1, color: colors.faint, marginBottom: 5 },
+  asideRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 3 },
+  asideName: { fontSize: 12.5, fontWeight: '600', color: colors.inkMid, flexShrink: 1 },
+  asideAmt: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.good, fontVariant: ['tabular-nums'] },
+  asideCost: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.inkMid, fontVariant: ['tabular-nums'] },
+  asideDay: { fontSize: 11, fontWeight: '500', color: colors.faint },
   disclaimer: { fontSize: 11, color: colors.faint, fontWeight: '500', marginTop: 14, marginHorizontal: 2 },
 
   // sheet

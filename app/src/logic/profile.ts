@@ -1,5 +1,8 @@
 import type { Profile } from '../db';
-import { estimate1099Tax, w2AnnualTax, nextQuarterlyDue, TaxEstimate } from './tax';
+// Explicit .ts on the value import so node:test can run this module; the type
+// comes in separately because node's type-stripping can't mix the two.
+import { estimate1099Tax, w2AnnualTax, nextQuarterlyDue } from './tax.ts';
+import type { TaxEstimate } from './tax';
 
 export interface ProfileSummary {
   w2AnnualGross: number;
@@ -33,8 +36,16 @@ export function summarizeProfile(p: Profile, today: Date): ProfileSummary {
   const annualTax = p.taxOverride != null ? p.taxOverride : estimate.total;
   const effectiveRate = annual1099Net > 0 ? annualTax / annual1099Net : 0;
 
-  const w2NetMonthly = p.hasW2 && w2AnnualGross > 0
-    ? p.w2MonthlyGross * (1 - w2AnnualTax(w2AnnualGross, p.filingStatus, p.stateRatePct) / w2AnnualGross)
+  // Withholding rate mirrors how payroll actually computes it: ADP annualizes
+  // the per-period wage (monthly × 12) and withholds at THAT rate — it neither
+  // knows nor cares that the job started mid-year. Basing the rate on the
+  // partial-year gross (fewer months → lower brackets → lower rate) made the
+  // app's take-home read higher than any paycheck that actually lands. The
+  // partial-year figure still drives the annual totals and the 1099 stacking —
+  // those are about real taxable income, which IS partial-year.
+  const annualizedW2 = p.w2MonthlyGross * 12;
+  const w2NetMonthly = p.hasW2 && annualizedW2 > 0
+    ? p.w2MonthlyGross * (1 - w2AnnualTax(annualizedW2, p.filingStatus, p.stateRatePct) / annualizedW2)
     : 0;
   const oneNetMonthly = p.has1099 ? p.income1099MonthlyOngoing * (1 - effectiveRate) : 0;
   const monthlyNetIncome = w2NetMonthly + oneNetMonthly;

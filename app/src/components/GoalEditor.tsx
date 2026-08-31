@@ -37,6 +37,7 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
   const [accountId, setAccountId] = useState<string | null>(null);
   const [contributionKey, setContributionKey] = useState<string | null>(null);
   const [mode, setMode] = useState<ContribMode>('amount');
+  const [trackMode, setTrackMode] = useState<'balance' | 'contributions'>('balance');
   const [targetDate, setTargetDate] = useState<string>(toIso(today.getFullYear() + 1, today.getMonth() + 1));
 
   const nextMonthIso = addMonthsIso(toIso(today.getFullYear(), today.getMonth() + 1), 1); // earliest allowed target
@@ -54,6 +55,7 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
     setAccountId(goal?.accountId ?? null);
     setContributionKey(goal?.contributionKey ?? null);
     setMode(goal?.targetDate ? 'date' : goal?.contributionKey ? 'auto' : 'amount');
+    setTrackMode(goal?.trackMode ?? 'balance');
     setTargetDate(goal?.targetDate ?? toIso(today.getFullYear() + 1, today.getMonth() + 1));
   }
 
@@ -82,10 +84,15 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
       accountId: accountId ?? null,
       contributionKey: mode === 'auto' ? contributionKey : null,
       targetDate: mode === 'date' ? targetDate : null,
+      trackMode,
       color,
     };
     if (goal) await updateGoal(goal.id, payload);
     else await addGoal(payload);
+    // Confirm explicitly. A save that silently closes is indistinguishable from
+    // one that silently failed, which is exactly how a dropped trackMode went
+    // unnoticed through two attempts.
+    toast(goal ? 'Goal saved' : 'Goal added');
     onClose();
   };
 
@@ -93,6 +100,17 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
     <BottomSheet visible={visible} onClose={onClose} title={goal ? 'Edit goal' : 'New goal'} scroll>
       <Field label="Name" value={name} onChangeText={setName} placeholder="Roth IRA" autoFocus />
       <Field label="Target amount" value={target} onChangeText={setTarget} placeholder="25000" keyboardType="decimal-pad" money />
+
+      <Text style={styles.section}>Progress measured by</Text>
+      <View style={styles.chips}>
+        <Chip label="Account balance" selected={trackMode === 'balance'} onPress={() => setTrackMode('balance')} />
+        <Chip label="Contributions" selected={trackMode === 'contributions'} onPress={() => setTrackMode('contributions')} />
+      </View>
+      <Text style={styles.note}>
+        {trackMode === 'contributions'
+          ? 'Counts only what you paid in this tax year — growth, dividends and any prior balance are excluded. Right for an IRA, where the limit is on contributions.'
+          : 'Tracks the account’s live balance, including growth.'}
+      </Text>
 
       <Text style={styles.section}>Track progress from</Text>
       <View style={styles.chips}>
@@ -162,6 +180,17 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
         ))}
       </View>
 
+      {!valid ? (
+        <Text style={styles.blockedNote}>
+          {name.trim().length === 0
+            ? 'Give the goal a name to save.'
+            : !(t > 0)
+              ? 'Enter a target amount to save.'
+              : mode === 'amount' && !(m >= 0)
+                ? 'Enter an amount per month to save.'
+                : 'Fill in the fields above to save.'}
+        </Text>
+      ) : null}
       <PrimaryButton label={goal ? 'Save goal' : 'Add goal'} disabled={!valid} onPress={save} />
       {goal ? (
         <DangerButton
@@ -179,6 +208,7 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
 const styles = StyleSheet.create({
   section: { fontSize: 11, fontWeight: '700', letterSpacing: 0.3, textTransform: 'uppercase', color: colors.greige, marginTop: 18, marginBottom: 10 },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  blockedNote: { fontSize: 12.5, fontWeight: '600', color: colors.warn, marginTop: 12, marginBottom: -4, textAlign: 'center' },
   note: { fontSize: 12.5, color: colors.greige, lineHeight: 18, marginTop: 10 },
   noteBold: { fontWeight: '800', color: colors.ink },
   stepper: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12, borderWidth: 1, borderColor: colors.line, borderRadius: 12, paddingHorizontal: 6, height: 46 },

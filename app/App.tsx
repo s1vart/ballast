@@ -1,41 +1,72 @@
-import React, { useState } from 'react';
-import { View, Text, Pressable, StyleSheet, ActivityIndicator } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  View, Text, Pressable, StyleSheet, ActivityIndicator,
+  ScrollView, useWindowDimensions, NativeSyntheticEvent, NativeScrollEvent, LayoutChangeEvent,
+} from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as Updates from 'expo-updates';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Path, Rect, Circle } from 'react-native-svg';
+import { useFonts, SourceSerif4_400Regular, SourceSerif4_600SemiBold } from '@expo-google-fonts/source-serif-4';
 import { Screen } from './src/components/Screen';
 import { FeedbackProvider } from './src/components/Feedback';
 import { DataProvider, useData } from './src/data/DataContext';
-import { colors } from './src/theme';
+import { colors, fonts } from './src/theme';
 import { Onboarding } from './src/screens/Onboarding';
-import { HomeScreen } from './src/screens/HomeScreen';
 import { BudgetsScreen } from './src/screens/BudgetsScreen';
 import { GoalsScreen } from './src/screens/GoalsScreen';
 import { AccountsScreen } from './src/screens/AccountsScreen';
 import { PaycheckScreen } from './src/screens/PaycheckScreen';
 
-type Tab = 'home' | 'budgets' | 'goals' | 'accounts' | 'paycheck';
+const TABS: Array<{ key: string; label: string; Screen: React.ComponentType }> = [
+  { key: 'budgets', label: 'Budgets', Screen: BudgetsScreen },
+  { key: 'goals', label: 'Goals', Screen: GoalsScreen },
+  { key: 'accounts', label: 'Accounts', Screen: AccountsScreen },
+  { key: 'paycheck', label: 'Paycheck', Screen: PaycheckScreen },
+];
 
 export default function App() {
   return (
-    <SafeAreaProvider>
-      <FeedbackProvider>
-        <DataProvider>
-          <Root />
-        </DataProvider>
-      </FeedbackProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <FeedbackProvider>
+          <DataProvider>
+            <Root />
+          </DataProvider>
+        </FeedbackProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
-/** Gate first run on onboarding; otherwise show the main tab shell. */
+/** Apply pending OTA updates on THIS launch (check → fetch → reload) so a new
+ *  update lands on a single reopen, not the second one. Fire-and-forget; never
+ *  blocks render, no-op in dev / when nothing new. */
+function useEagerUpdates() {
+  useEffect(() => {
+    if (__DEV__) return;
+    (async () => {
+      try {
+        const u = await Updates.checkForUpdateAsync();
+        if (u.isAvailable) {
+          const fetched = await Updates.fetchUpdateAsync();
+          if (fetched.isNew) await Updates.reloadAsync();
+        }
+      } catch { /* offline / Tailscale off — try again next launch */ }
+    })();
+  }, []);
+}
+
+/** Gate first run on onboarding + the serif face; otherwise the main tab shell. */
 function Root() {
+  useEagerUpdates();
   const { loading, onboarded } = useData();
-  if (loading) {
+  const [fontsLoaded] = useFonts({ SourceSerif4_400Regular, SourceSerif4_600SemiBold });
+  if (loading || !fontsLoaded) {
     return (
       <Screen>
         <View style={styles.loading}>
-          <ActivityIndicator color={colors.teal} size="large" />
+          <ActivityIndicator color={colors.ink} size="large" />
         </View>
       </Screen>
     );
@@ -44,66 +75,63 @@ function Root() {
 }
 
 function Shell() {
-  const [tab, setTab] = useState<Tab>('home');
+  const { width } = useWindowDimensions();
+  const [index, setIndex] = useState(0);
+  const [pagerH, setPagerH] = useState(0);
+  const pager = useRef<ScrollView>(null);
+
+  // Native animated scroll — no JS-per-frame bridge lag. setIndex first so the
+  // tab highlight flips instantly (no wait for the scroll to settle).
+  const goTo = useCallback((i: number) => {
+    setIndex(i);
+    pager.current?.scrollTo({ x: i * width, animated: true });
+  }, [width]);
+
+  const onScrollEnd = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const i = Math.round(e.nativeEvent.contentOffset.x / width);
+    if (i !== index) setIndex(i);
+  }, [width, index]);
+
+  const onLayout = useCallback((e: LayoutChangeEvent) => setPagerH(e.nativeEvent.layout.height), []);
 
   return (
     <Screen edges={['top']}>
       <StatusBar style="dark" />
-      <View style={{ flex: 1 }}>
-        {tab === 'home' && <HomeScreen />}
-        {tab === 'budgets' && <BudgetsScreen />}
-        {tab === 'goals' && <GoalsScreen />}
-        {tab === 'accounts' && <AccountsScreen />}
-        {tab === 'paycheck' && <PaycheckScreen />}
+      <View style={{ flex: 1 }} onLayout={onLayout}>
+        <ScrollView
+          ref={pager}
+          horizontal
+          pagingEnabled
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={onScrollEnd}
+          scrollEventThrottle={16}
+          keyboardShouldPersistTaps="handled"
+        >
+          {TABS.map(({ key, Screen: S }) => (
+            <View key={key} style={{ width, height: pagerH }}>
+              <S />
+            </View>
+          ))}
+        </ScrollView>
       </View>
-      <TabBar tab={tab} onChange={setTab} />
+      <TabBar index={index} onChange={goTo} />
     </Screen>
   );
 }
 
-function TabBar({ tab, onChange }: { tab: Tab; onChange: (t: Tab) => void }) {
+/** Folio tab bar: full-height gapless touch zones (safe-area lives INSIDE each
+ *  button, so there's no dead strip below), mono labels, active tick. */
+function TabBar({ index, onChange }: { index: number; onChange: (i: number) => void }) {
   const insets = useSafeAreaInsets();
-  const items: Array<{ key: Tab; label: string; icon: (c: string) => React.ReactNode }> = [
-    { key: 'home', label: 'Home', icon: (c) => (
-      <Svg width={22} height={22} viewBox="0 0 22 22" fill="none">
-        <Path d="M3.5 9L11 3.5L18.5 9V17.5a1 1 0 01-1 1H4.5a1 1 0 01-1-1V9z" stroke={c} strokeWidth={1.7} strokeLinejoin="round" />
-        <Path d="M8.5 18.5v-5h5v5" stroke={c} strokeWidth={1.7} strokeLinejoin="round" />
-      </Svg>
-    )},
-    { key: 'budgets', label: 'Budgets', icon: (c) => (
-      <Svg width={22} height={22} viewBox="0 0 22 22" fill="none">
-        <Rect x={3.5} y={3.5} width={15} height={15} rx={2.5} stroke={c} strokeWidth={1.7} />
-        <Path d="M7 14v-3M11 14V8M15 14v-5" stroke={c} strokeWidth={1.7} strokeLinecap="round" />
-      </Svg>
-    )},
-    { key: 'goals', label: 'Goals', icon: (c) => (
-      <Svg width={22} height={22} viewBox="0 0 22 22" fill="none">
-        <Circle cx={11} cy={11} r={7.5} stroke={c} strokeWidth={1.7} />
-        <Path d="M11 11l3.5-2M11 11V6" stroke={c} strokeWidth={1.7} strokeLinecap="round" />
-      </Svg>
-    )},
-    { key: 'accounts', label: 'Accounts', icon: (c) => (
-      <Svg width={22} height={22} viewBox="0 0 22 22" fill="none">
-        <Rect x={3} y={5.5} width={16} height={11} rx={2} stroke={c} strokeWidth={1.7} />
-        <Path d="M3 9h16M14 13h2.5" stroke={c} strokeWidth={1.7} strokeLinecap="round" />
-      </Svg>
-    )},
-    { key: 'paycheck', label: 'Paycheck', icon: (c) => (
-      <Svg width={22} height={22} viewBox="0 0 22 22" fill="none">
-        <Rect x={3.5} y={4.5} width={15} height={13} rx={2} stroke={c} strokeWidth={1.7} />
-        <Path d="M7 8.5h5M7 11.5h8" stroke={c} strokeWidth={1.7} strokeLinecap="round" />
-      </Svg>
-    )},
-  ];
+  const pad = Math.max(insets.bottom, 12);
   return (
-    <View style={[styles.tabbar, { paddingBottom: Math.max(insets.bottom, 8) }]}>
-      {items.map((it) => {
-        const active = tab === it.key;
-        const c = active ? colors.teal : colors.faint;
+    <View style={styles.tabbar}>
+      {TABS.map((it, i) => {
+        const active = i === index;
         return (
-          <Pressable key={it.key} style={styles.tab} onPress={() => onChange(it.key)}>
-            {it.icon(c)}
-            <Text style={[styles.tabLabel, { color: c }]}>{it.label}</Text>
+          <Pressable key={it.key} style={[styles.tab, { paddingBottom: pad + 20 }]} onPress={() => onChange(i)}>
+            <View style={[styles.tick, active && styles.tickOn]} />
+            <Text style={[styles.tabLabel, active && styles.tabLabelOn]}>{it.label.toUpperCase()}</Text>
           </Pressable>
         );
       })}
@@ -116,11 +144,14 @@ const styles = StyleSheet.create({
   tabbar: {
     flexDirection: 'row',
     borderTopWidth: 1,
-    borderTopColor: '#EAECEF',
+    borderTopColor: colors.line,
     backgroundColor: 'rgba(255,255,255,0.97)',
-    paddingTop: 9,
-    paddingHorizontal: 4,
   },
-  tab: { flex: 1, alignItems: 'center', gap: 4 },
-  tabLabel: { fontSize: 9.5, fontWeight: '600' },
+  // each tab fills full width slice AND full height (incl. safe area) → gapless, no dead zone
+  // touch zone unchanged; label just rides higher (less top pad, more bottom pad)
+  tab: { flex: 1, alignItems: 'center', justifyContent: 'flex-start', gap: 11, paddingTop: 3 },
+  tick: { width: 26, height: 2, backgroundColor: 'transparent' },
+  tickOn: { backgroundColor: colors.ink },
+  tabLabel: { fontSize: 10, fontFamily: fonts.mono, color: colors.faint, letterSpacing: 1.6 },
+  tabLabelOn: { color: colors.ink, fontWeight: '700' },
 });

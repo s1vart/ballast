@@ -1,17 +1,17 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { ScrollView, View, Text, StyleSheet, Pressable, ActivityIndicator } from 'react-native';
 import Svg, { Rect, Path } from 'react-native-svg';
-import { colors, radius, money, guessCardColor } from '../theme';
-import { Card, Money, SectionHead, Swatch } from '../components/ui';
+import { SvgXml } from 'react-native-svg';
+import { colors, fonts, radius, money } from '../theme';
+import { Card, Money, SectionHead } from '../components/ui';
+import { brandLogoFor } from '../components/brandLogos';
 import { useFeedback } from '../components/Feedback';
 import { AccountEditor } from '../components/AccountEditor';
+import { AccountDetail } from '../components/AccountDetail';
+import { ManageAccountsSheet } from '../components/ManageAccountsSheet';
 import { useData } from '../data/DataContext';
+import type { SyncError, ItemStatus } from '../api';
 import { Account, isCash, isLiability, isInvestment, isRetirement, displayName } from '../types';
-
-const MONTHS = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-] as const;
 
 // ---------- inline icons (ported from the prototype SVGs) ----------
 
@@ -46,12 +46,134 @@ function PlusSquareGlyph({ color }: { color: string }) {
   );
 }
 
-function InvestGlyph({ color }: { color: string }) {
+/** Hours since an ISO timestamp, or null when never. */
+function hoursSince(iso: string | null): number | null {
+  if (!iso) return null;
+  return (Date.now() - Date.parse(iso)) / 3_600_000;
+}
+
+const freshness = (h: number | null): string =>
+  h === null ? 'never updated'
+    : h < 1 ? 'updated just now'
+    : h < 24 ? `updated ${Math.round(h)}h ago`
+    : `updated ${Math.round(h / 24)}d ago`;
+
+/**
+ * Banks that are error-free but have stopped refreshing.
+ *
+ * This is the failure the error banner cannot catch: accountsGet keeps serving
+ * cached balances, so a bank whose background refresh is failing looks perfectly
+ * healthy while its numbers quietly age. 18h is past a normal refresh cycle
+ * without being twitchy about an overnight gap.
+ */
+const STALE_HOURS = 18;
+
+function StaleNotice({ statuses, errors }: { statuses: ItemStatus[]; errors: SyncError[] }) {
+  const broken = new Set(errors.map((e) => e.item_id));
+  const stale = statuses
+    .filter((s) => !broken.has(s.item_id))
+    .map((s) => ({ ...s, h: hoursSince(s.lastUpdate) }))
+    .filter((s) => s.h === null || s.h >= STALE_HOURS)
+    .sort((a, b) => (b.h ?? 1e9) - (a.h ?? 1e9));
+  if (stale.length === 0) return null;
+
   return (
-    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-      <Path d="M4 18l5-5 3 3 7-8" stroke={color} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
-      <Path d="M15 8h4v4" stroke={color} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
-    </Svg>
+    <View style={styles.staleBox}>
+      <Text style={styles.staleTitle}>
+        {stale.length === 1 ? 'One bank has stopped refreshing' : `${stale.length} banks have stopped refreshing`}
+      </Text>
+      {stale.map((s) => (
+        <Text key={s.item_id} style={styles.staleLine}>
+          {`${s.institution ?? 'A linked bank'} — ${freshness(s.h)}`}
+        </Text>
+      ))}
+      <Text style={styles.staleNote}>
+        No error reported, so nothing needs reconnecting. The bank isn’t answering Plaid’s
+        background refresh; these balances are the last ones it sent.
+      </Text>
+    </View>
+  );
+}
+
+// ---------- sync failure banner ----------
+
+/** Plain-English cause per Plaid error code, phrased as what the user must do. */
+function relinkReason(code: string): string {
+  switch (code) {
+    case 'ITEM_LOGIN_REQUIRED':
+    case 'PENDING_EXPIRATION':
+    case 'PENDING_DISCONNECT':
+      return 'needs you to sign in again';
+    case 'NO_ACCOUNTS':
+    case 'ACCESS_NOT_GRANTED':
+      return 'isn’t sharing any accounts — reconnect and tick the accounts you want';
+    case 'ITEM_NOT_FOUND':
+    case 'INVALID_ACCESS_TOKEN':
+      return 'connection was removed';
+    case 'INSTITUTION_NO_LONGER_SUPPORTED':
+      return 'is no longer supported by Plaid';
+    default:
+      return 'stopped syncing';
+  }
+}
+
+/**
+ * Stale balances used to be indistinguishable from correct ones — a broken bank
+ * failed silently and the app kept showing whatever it last saw. This says so.
+ */
+function SyncBanner({
+  errors, serverUnreachable, onRepair, repairingItem,
+}: {
+  errors: SyncError[];
+  serverUnreachable: boolean;
+  onRepair: (e: SyncError) => void;
+  repairingItem: string | null;
+}) {
+  const relink = errors.filter((e) => e.needsRelink);
+  const transient = errors.filter((e) => !e.needsRelink);
+
+  if (relink.length === 0 && transient.length === 0 && !serverUnreachable) return null;
+
+  return (
+    <View style={styles.bannerWrap}>
+      {relink.length > 0 ? (
+        <View style={styles.bannerBad}>
+          <Text style={styles.bannerTitle}>
+            {relink.length === 1 ? '1 bank needs reconnecting' : `${relink.length} banks need reconnecting`}
+          </Text>
+          <Text style={styles.bannerNote}>Balances below are the last ones we could read.</Text>
+          {/* One button per bank: each repairs its own item in place, so your
+              categorizations survive. A blanket "Connect a bank" would create a
+              second item and wipe them. */}
+          {relink.map((e) => (
+            <View key={e.item_id} style={styles.bannerItem}>
+              <Text style={styles.bannerLine}>
+                {`${e.institution ?? 'A linked bank'} ${relinkReason(e.code)}.`}
+              </Text>
+              <Pressable
+                onPress={() => onRepair(e)}
+                disabled={repairingItem !== null}
+                style={({ pressed }) => [styles.bannerBtn, pressed && styles.bannerBtnPressed, repairingItem !== null && styles.bannerBtnBusy]}
+              >
+                {repairingItem === e.item_id
+                  ? <ActivityIndicator size="small" color="#fff" />
+                  : <Text style={styles.bannerBtnText}>{`Reconnect ${e.institution ?? 'bank'}`}</Text>}
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {transient.length > 0 ? (
+        <Text style={styles.bannerSoft}>
+          {`${transient.map((e) => e.institution ?? 'A bank').join(', ')} couldn’t refresh just now — it should clear on its own.`}
+        </Text>
+      ) : null}
+
+      {serverUnreachable ? (
+        <Text style={styles.bannerSoft}>Can’t reach the server — showing the last synced balances.</Text>
+      ) : null}
+    </View>
   );
 }
 
@@ -68,6 +190,18 @@ function acctKind(a: Account): AcctKind {
 
 function capitalize(s: string): string {
   return s.length > 0 ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+/** Real institution mark (monochrome ink) in a standard tile; falls back to the
+ *  generic account glyph when we don't have the bank's logo. */
+function BankLogo({ institution, kind }: { institution: string | null | undefined; kind: AcctKind }) {
+  const xml = brandLogoFor(institution);
+  if (!xml) return <AccountIcon kind={kind} />;
+  return (
+    <View style={styles.logoTile}>
+      <SvgXml xml={xml} width="100%" height="100%" />
+    </View>
+  );
 }
 
 function AccountIcon({ kind }: { kind: AcctKind }) {
@@ -96,12 +230,17 @@ function AccountIcon({ kind }: { kind: AcctKind }) {
 
 export function AccountsScreen() {
   const {
-    accounts, categories, recurring, breakdown, savingsTransfer, totalCash, cardDebt, netWorth,
-    checkingBalance, projection, today, syncBank, linkBank, pendingByAccount, investmentsTotal,
+    accounts, totalCash, cardDebt, netWorth,
+    syncBank, linkBank, pendingByAccount, investmentsTotal,
+    syncErrors, serverUnreachable, repairItem, itemStatuses,
   } = useData();
   const { toast } = useFeedback();
   const [linking, setLinking] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [detailAccount, setDetailAccount] = useState<Account | null>(null);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [repairingItem, setRepairingItem] = useState<string | null>(null);
+  const [showHidden, setShowHidden] = useState<{ cash: boolean; cards: boolean; invest: boolean }>({ cash: false, cards: false, invest: false });
 
   const cashAccounts = useMemo(() => accounts.filter(isCash), [accounts]);
   const cardAccounts = useMemo(() => accounts.filter(isLiability), [accounts]);
@@ -109,11 +248,49 @@ export function AccountsScreen() {
 
   const [syncing, setSyncing] = useState(false);
 
-  const bills = useMemo(() => recurring.reduce((s, b) => s + b.amount, 0), [recurring]);
-  const variableBudget = useMemo(() => categories.reduce((s, c) => s + c.monthlyLimit, 0), [categories]);
-
-  const monthName = MONTHS[today.getMonth()] ?? '';
-  const lastDay = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+  /** Render a section's account rows: visible first, hidden collapsed behind a
+   *  "See all" toggle. Long-press any row opens the reorder/hide sheet. */
+  const renderRows = (
+    items: Account[],
+    sectionKey: 'cash' | 'cards' | 'invest',
+    onPress: (a: Account) => void,
+    caption: (a: Account) => string,
+    right: (a: Account) => React.ReactNode,
+    emptyHint?: string,
+  ) => {
+    const vis = items.filter((a) => a.hidden !== 1);
+    const hid = items.filter((a) => a.hidden === 1);
+    const rows = showHidden[sectionKey] ? [...vis, ...hid] : vis;
+    return (
+      <Card style={styles.acctCard}>
+        {rows.map((a, i) => {
+          const isHidden = a.hidden === 1;
+          return (
+            <Pressable
+              key={a.id}
+              onPress={() => onPress(a)}
+              onLongPress={() => setManageOpen(true)}
+              delayLongPress={300}
+              style={({ pressed }) => [styles.acctRow, i === rows.length - 1 && styles.acctRowLast, pressed && styles.acctRowPressed, isHidden && styles.acctRowHidden]}
+            >
+              <BankLogo institution={a.institution} kind={acctKind(a)} />
+              <View style={styles.acctMain}>
+                <Text style={styles.acctName} numberOfLines={1}>{displayName(a)}{a.mask ? ` ••${a.mask}` : ''}</Text>
+                <Text style={styles.acctCaption} numberOfLines={1}>{isHidden ? 'HIDDEN' : caption(a)}</Text>
+              </View>
+              <View style={styles.acctRight}>{right(a)}</View>
+            </Pressable>
+          );
+        })}
+        {emptyHint && rows.length === 0 ? <Text style={styles.emptyHint}>{emptyHint}</Text> : null}
+        {hid.length > 0 ? (
+          <Pressable onPress={() => setShowHidden((s) => ({ ...s, [sectionKey]: !s[sectionKey] }))} style={styles.seeAll}>
+            <Text style={styles.seeAllTx}>{showHidden[sectionKey] ? 'SHOW LESS' : `SEE ALL · ${hid.length} HIDDEN`}</Text>
+          </Pressable>
+        ) : null}
+      </Card>
+    );
+  };
 
   const handleSync = useCallback(async () => {
     if (syncing) return;
@@ -127,6 +304,22 @@ export function AccountsScreen() {
     }
   }, [syncing, syncBank]);
 
+
+  /** NO_ACCOUNTS / ACCESS_NOT_GRANTED mean the connection is live but shares no
+   *  accounts — those need the bank's account-picker reopened, not just a re-auth. */
+  const handleRepair = useCallback(async (e: SyncError) => {
+    if (repairingItem) return;
+    setRepairingItem(e.item_id);
+    try {
+      await repairItem(e.item_id, e.code === 'NO_ACCOUNTS' || e.code === 'ACCESS_NOT_GRANTED');
+      toast(`${e.institution ?? 'Bank'} reconnected`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg !== 'cancelled') toast('Reconnect failed — try again in a moment');
+    } finally {
+      setRepairingItem(null);
+    }
+  }, [repairingItem, repairItem, toast]);
 
   const handleLink = useCallback(async () => {
     if (linking) return;
@@ -143,20 +336,21 @@ export function AccountsScreen() {
   }, [linking, linkBank, toast]);
 
 
-  const ledger: Array<{ key: string; label: string; swatch: string; value: string; color?: string }> = [
-    { key: 'start', label: 'Starting balance', swatch: colors.faint, value: money(checkingBalance) },
-    { key: 'net', label: 'Take-home pay', swatch: colors.good, value: money(breakdown.net, { sign: true }), color: colors.good },
-    { key: 'bills', label: 'Recurring bills', swatch: colors.bad, value: money(-bills), color: colors.bad },
-    { key: 'variable', label: 'Variable budget', swatch: colors.warn, value: money(-variableBudget), color: colors.bad },
-    { key: 'savings', label: 'Savings transfer', swatch: colors.indigo, value: money(-savingsTransfer), color: colors.bad },
-  ];
-
   return (
     <ScrollView
       style={styles.root}
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
     >
+      <StaleNotice statuses={itemStatuses} errors={syncErrors} />
+
+      <SyncBanner
+        errors={syncErrors}
+        serverUnreachable={serverUnreachable}
+        onRepair={handleRepair}
+        repairingItem={repairingItem}
+      />
+
       {/* Cash */}
       <View style={styles.firstHead}>
         <SectionHead title="Cash" action={syncing ? undefined : 'Sync'} onAction={handleSync} />
@@ -167,37 +361,22 @@ export function AccountsScreen() {
         {`  across ${cashAccounts.length} account${cashAccounts.length === 1 ? '' : 's'}`}
       </Text>
 
-      <Card style={styles.acctCard}>
-        {cashAccounts.map((a, i) => (
-          <Pressable
-            key={a.id}
-            onPress={() => setEditingAccount(a)}
-            style={({ pressed }) => [styles.acctRow, i === cashAccounts.length - 1 && styles.acctRowLast, pressed && styles.acctRowPressed]}
-          >
-            <AccountIcon kind={acctKind(a)} />
-            <View style={styles.acctMain}>
-              <Text style={styles.acctName} numberOfLines={1}>
-                {displayName(a)}{a.mask ? ` ••${a.mask}` : ''}
-              </Text>
-              <Text style={styles.acctCaption} numberOfLines={1}>
-                {`${a.institution ?? 'Manual'} · ${capitalize(a.subtype ?? a.type ?? 'cash')}`}
+      {renderRows(
+        cashAccounts, 'cash',
+        (a) => setEditingAccount(a),
+        (a) => `${a.institution ?? 'Manual'} · ${capitalize(a.subtype ?? a.type ?? 'cash')}`,
+        (a) => (
+          <>
+            <Money style={styles.acctBalance}>{money(a.balance)}</Money>
+            <View style={[styles.badge, a.source === 'plaid' ? styles.badgeSynced : styles.badgeManual]}>
+              <Text style={[styles.badgeText, a.source === 'plaid' ? styles.badgeTextSynced : styles.badgeTextManual]}>
+                {a.source === 'plaid' ? 'Synced' : 'Manual'}
               </Text>
             </View>
-            <View style={styles.acctRight}>
-              <Money style={styles.acctBalance}>{money(a.balance)}</Money>
-              <View style={[styles.badge, a.source === 'plaid' ? styles.badgeSynced : styles.badgeManual]}>
-                <Text style={[styles.badgeText, a.source === 'plaid' ? styles.badgeTextSynced : styles.badgeTextManual]}>
-                  {a.source === 'plaid' ? 'Synced' : 'Manual'}
-                </Text>
-              </View>
-            </View>
-          </Pressable>
-        ))}
-
-        {cashAccounts.length === 0 ? (
-          <Text style={styles.emptyHint}>No cash accounts yet — connect a bank below to pull real balances.</Text>
-        ) : null}
-      </Card>
+          </>
+        ),
+        'No cash accounts yet — connect a bank below to pull real balances.',
+      )}
 
       {/* Distinct Connect-a-bank CTA (manual add removed — Plaid link is the way in) */}
       <Pressable
@@ -223,33 +402,18 @@ export function AccountsScreen() {
             <Money style={[styles.sectionTotalBold, { color: colors.bad }]}>{money(cardDebt)}</Money>
             {`  owed across ${cardAccounts.length} card${cardAccounts.length === 1 ? '' : 's'}`}
           </Text>
-          <View style={styles.cardGrid}>
-            {cardAccounts.map((a) => {
-              const tile = a.color ?? guessCardColor(`${a.institution ?? ''} ${a.name}`);
+          {renderRows(
+            cardAccounts, 'cards',
+            (a) => setDetailAccount(a),
+            (a) => {
               const pend = pendingByAccount[a.id] ?? 0;
-              const owed = (a.balance ?? 0) + pend;
-              return (
-                <Pressable
-                  key={a.id}
-                  onPress={() => setEditingAccount(a)}
-                  style={({ pressed }) => [styles.cardTile, { backgroundColor: tile }, pressed && styles.cardTilePressed]}
-                >
-                  <View style={styles.cardTileTop}>
-                    <Text style={styles.cardInst} numberOfLines={1}>{a.institution ?? 'Card'}</Text>
-                    <Text style={styles.cardMask}>••{a.mask ?? '----'}</Text>
-                  </View>
-                  <Text style={styles.cardName} numberOfLines={1}>{displayName(a)}</Text>
-                  <View style={styles.cardTileBottom}>
-                    <View>
-                      <Text style={styles.cardOwedLabel}>Balance owed</Text>
-                      {pend !== 0 ? <Text style={styles.cardPending}>incl. {money(pend)} pending</Text> : null}
-                    </View>
-                    <Money style={styles.cardOwed}>{money(owed)}</Money>
-                  </View>
-                </Pressable>
-              );
-            })}
-          </View>
+              return pend !== 0 ? `INCL. ${money(pend)} PENDING` : `${(a.institution ?? 'Card').toUpperCase()} · CREDIT`;
+            },
+            (a) => {
+              const owed = (a.balance ?? 0) + (pendingByAccount[a.id] ?? 0);
+              return <Money style={[styles.acctBalance, { color: colors.bad }]}>−{money(owed).slice(1)}</Money>;
+            },
+          )}
         </>
       ) : null}
 
@@ -261,36 +425,24 @@ export function AccountsScreen() {
             <Money style={styles.sectionTotalBold}>{money(investmentsTotal)}</Money>
             {`  across ${investmentAccounts.length} account${investmentAccounts.length === 1 ? '' : 's'}`}
           </Text>
-          <Card style={styles.acctCard}>
-            {investmentAccounts.map((a, i) => {
+          {renderRows(
+            investmentAccounts, 'invest',
+            (a) => setEditingAccount(a),
+            (a) => `${a.institution ?? 'Investments'} · ${capitalize(a.subtype ?? a.type ?? 'brokerage')}`,
+            (a) => {
               const retire = isRetirement(a);
               return (
-                <Pressable
-                  key={a.id}
-                  onPress={() => setEditingAccount(a)}
-                  style={({ pressed }) => [styles.acctRow, i === investmentAccounts.length - 1 && styles.acctRowLast, pressed && styles.acctRowPressed]}
-                >
-                  <View style={[styles.acctIcon, { backgroundColor: retire ? colors.indigo + '1A' : colors.blueBg }]}>
-                    <InvestGlyph color={retire ? colors.indigo : colors.blue} />
-                  </View>
-                  <View style={styles.acctMain}>
-                    <Text style={styles.acctName} numberOfLines={1}>{displayName(a)}{a.mask ? ` ••${a.mask}` : ''}</Text>
-                    <Text style={styles.acctCaption} numberOfLines={1}>
-                      {`${a.institution ?? 'Investments'} · ${capitalize(a.subtype ?? a.type ?? 'brokerage')}`}
+                <>
+                  <Money style={styles.acctBalance}>{money(a.balance)}</Money>
+                  <View style={[styles.badge, retire ? styles.badgeRetire : styles.badgeBroker]}>
+                    <Text style={[styles.badgeText, retire ? styles.badgeTextRetire : styles.badgeTextBroker]}>
+                      {retire ? 'Retirement' : 'Brokerage'}
                     </Text>
                   </View>
-                  <View style={styles.acctRight}>
-                    <Money style={styles.acctBalance}>{money(a.balance)}</Money>
-                    <View style={[styles.badge, retire ? styles.badgeRetire : styles.badgeBroker]}>
-                      <Text style={[styles.badgeText, retire ? styles.badgeTextRetire : styles.badgeTextBroker]}>
-                        {retire ? 'Retirement' : 'Brokerage'}
-                      </Text>
-                    </View>
-                  </View>
-                </Pressable>
+                </>
               );
-            })}
-          </Card>
+            },
+          )}
         </>
       ) : null}
 
@@ -308,28 +460,15 @@ export function AccountsScreen() {
         onClose={() => setEditingAccount(null)}
       />
 
-      {/* End-of-month projection */}
-      <SectionHead title="End-of-month projection" />
-      <Card style={styles.calc}>
-        <Text style={styles.calcLabel}>{`Where checking lands · ${monthName} ${lastDay}`}</Text>
+      {/* Card drill-down: current charges; "Edit" hands off to the editor */}
+      <AccountDetail
+        account={detailAccount}
+        onClose={() => setDetailAccount(null)}
+        onEdit={(a) => { setDetailAccount(null); setEditingAccount(a); }}
+      />
 
-        {ledger.map((row) => (
-          <View key={row.key} style={styles.lrow}>
-            <View style={styles.lrowLeft}>
-              <Swatch color={row.swatch} />
-              <Text style={styles.lrowLabel}>{row.label}</Text>
-            </View>
-            <Money style={[styles.lrowValue, row.color ? { color: row.color } : null] as never}>
-              {row.value}
-            </Money>
-          </View>
-        ))}
-
-        <View style={[styles.lrow, styles.lrowTotal]}>
-          <Text style={styles.totalLabel}>Projected balance</Text>
-          <Money style={styles.totalValue}>{money(projection)}</Money>
-        </View>
-      </Card>
+      {/* Long-press any account row → reorder + hide */}
+      <ManageAccountsSheet visible={manageOpen} onClose={() => setManageOpen(false)} />
 
     </ScrollView>
   );
@@ -339,11 +478,34 @@ const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.ground },
   content: { paddingHorizontal: 16, paddingBottom: 24 },
 
+  // sync failure banner
+  bannerWrap: { marginTop: 14, marginBottom: 4, gap: 8 },
+  bannerBad: {
+    backgroundColor: colors.badBg, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 13,
+    borderWidth: 1, borderColor: '#E7CFCB',
+  },
+  bannerTitle: { fontSize: 14.5, fontWeight: '800', color: colors.bad, letterSpacing: -0.2 },
+  bannerItem: { marginTop: 12, borderTopWidth: 1, borderTopColor: '#E7CFCB', paddingTop: 10 },
+  bannerLine: { fontSize: 13, fontWeight: '500', color: colors.ink, lineHeight: 18 },
+  bannerNote: { fontSize: 12, fontWeight: '500', color: colors.inkSoft, marginTop: 6 },
+  bannerBtn: {
+    alignItems: 'center', justifyContent: 'center', height: 40, borderRadius: 11,
+    backgroundColor: colors.bad, marginTop: 10,
+  },
+  bannerBtnPressed: { opacity: 0.85 },
+  bannerBtnBusy: { opacity: 0.6 },
+  bannerBtnText: { color: '#fff', fontSize: 14.5, fontWeight: '800', letterSpacing: -0.2 },
+  staleBox: { marginTop: 14, backgroundColor: colors.card, borderRadius: 14, borderWidth: 1, borderColor: colors.line, paddingHorizontal: 14, paddingVertical: 13 },
+  staleTitle: { fontSize: 13.5, fontWeight: '800', color: colors.warn, letterSpacing: -0.2 },
+  staleLine: { fontSize: 13, fontWeight: '600', color: colors.ink, marginTop: 6 },
+  staleNote: { fontSize: 11.5, fontWeight: '500', color: colors.inkSoft, marginTop: 8, lineHeight: 16 },
+  bannerSoft: { fontSize: 12.5, fontWeight: '500', color: colors.inkSoft, marginHorizontal: 2, lineHeight: 17 },
+
   // The prototype's first sechead uses margin-top:8 instead of 18.
   firstHead: { marginTop: -10 },
   syncSpinner: { position: 'absolute', right: 2, top: 8 },
-  sectionTotal: { fontSize: 13, color: colors.inkSoft, fontWeight: '500', marginTop: -4, marginBottom: 10, marginHorizontal: 2 },
-  sectionTotalBold: { fontSize: 15, fontWeight: '800', color: colors.ink },
+  sectionTotal: { fontSize: 13.5, color: colors.inkSoft, fontWeight: '500', marginTop: -4, marginBottom: 10, marginHorizontal: 2 },
+  sectionTotalBold: { fontSize: 16, fontFamily: fonts.serif, color: colors.ink },
   // card tiles (debt)
   cardGrid: { gap: 11 },
   cardTile: { borderRadius: 16, padding: 16, minHeight: 104, justifyContent: 'space-between' },
@@ -361,8 +523,8 @@ const styles = StyleSheet.create({
   badgeBroker: { backgroundColor: colors.blueBg },
   badgeTextBroker: { color: colors.blue },
   netRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 14, marginHorizontal: 2 },
-  netLabel: { fontSize: 13.5, fontWeight: '700', color: colors.inkMid },
-  netValue: { fontSize: 18, fontWeight: '800', letterSpacing: -0.3 },
+  netLabel: { fontSize: 14, fontFamily: fonts.serif, color: colors.inkMid },
+  netValue: { fontSize: 18, fontFamily: fonts.serif, letterSpacing: -0.3 },
 
   // Account rows
   acctCard: { overflow: 'hidden' },
@@ -386,6 +548,9 @@ const styles = StyleSheet.create({
   },
   acctRowLast: { borderBottomWidth: 0 },
   acctRowPressed: { backgroundColor: colors.lineSoft },
+  acctRowHidden: { opacity: 0.5 },
+  seeAll: { paddingVertical: 12, alignItems: 'center', borderTopWidth: 1, borderTopColor: colors.lineSoft },
+  seeAllTx: { fontSize: 9.5, fontFamily: fonts.mono, fontWeight: '700', color: colors.inkSoft, letterSpacing: 1.3 },
   acctIcon: {
     width: 38,
     height: 38,
@@ -394,10 +559,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   acctMain: { flex: 1, minWidth: 0 },
-  acctName: { fontSize: 14, fontWeight: '700', color: colors.ink },
-  acctCaption: { fontSize: 11, fontWeight: '500', color: colors.greige, marginTop: 2 },
+  acctName: { fontSize: 15, fontWeight: '600', color: colors.ink },
+  acctCaption: { fontSize: 10.5, fontFamily: fonts.mono, color: colors.inkSoft, marginTop: 3, letterSpacing: 0.5, textTransform: 'uppercase' },
   acctRight: { alignItems: 'flex-end', gap: 4 },
-  acctBalance: { fontSize: 16, fontWeight: '700', letterSpacing: -0.3, color: colors.ink },
+  acctBalance: { fontSize: 16, fontFamily: fonts.serif, letterSpacing: -0.3, color: colors.ink, fontVariant: ['tabular-nums'] },
+  logoTile: { width: 46, height: 30, borderRadius: 8, borderWidth: 1, borderColor: colors.line, backgroundColor: colors.card, alignItems: 'center', justifyContent: 'center', paddingVertical: 5, paddingHorizontal: 7 },
   badge: {
     paddingHorizontal: 7,
     paddingVertical: 2,
@@ -434,8 +600,8 @@ const styles = StyleSheet.create({
     marginTop: 6,
     paddingTop: 13,
   },
-  totalLabel: { fontSize: 15, fontWeight: '800', color: colors.ink },
-  totalValue: { fontSize: 19, fontWeight: '800', color: colors.teal },
+  totalLabel: { fontSize: 15, fontFamily: fonts.serif, color: colors.ink },
+  totalValue: { fontSize: 19, fontFamily: fonts.serif, color: colors.ink },
 
   // Add-account sheet
   modalRoot: { flex: 1, justifyContent: 'flex-end' },

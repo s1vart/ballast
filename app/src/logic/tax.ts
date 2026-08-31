@@ -105,6 +105,102 @@ export function w2AnnualTax(w2Gross: number, filing: Filing, stateRatePct: numbe
   return fed + fica + state;
 }
 
+/**
+ * Full-year reconciliation, split by income type, netting to owed-or-refund.
+ *
+ * estimate1099Tax answers a narrower question — the EXTRA tax the 1099 creates —
+ * on the assumption that payroll withholding roughly covers the W2 side. That
+ * assumption breaks for a mid-year start: payroll annualises your current rate,
+ * so someone who starts in August at $6,000/month is withheld against $72,000
+ * of expected wages while actually earning $30,000. The excess is a credit
+ * against the whole bill, including the self-employment side, and ignoring it
+ * overstated the amount to set aside by roughly $1,500.
+ *
+ * FICA is not reconciled: it is a flat rate on actual wages, so what is withheld
+ * is exactly what is owed. Only income tax can be over- or under-withheld.
+ *
+ * Estimates only. Not tax advice.
+ */
+export interface TaxYearInput {
+  filing: Filing;
+  stateRatePct: number;
+  w2MonthlyGross: number;   // current monthly wage; payroll annualises THIS
+  w2MonthsWorked: number;   // months of W2 wages in the tax year
+  annual1099Net: number;    // 1099 income net of business expenses
+}
+
+export interface TaxYearReconciliation {
+  w2: {
+    gross: number;
+    federalWithheld: number;   // withheld at the annualised rate, over months worked
+    ficaWithheld: number;      // exact on actual wages
+    stateWithheld: number;
+  };
+  selfEmployed: {
+    net: number;
+    seTax: number;             // additional, never covered by payroll withholding
+  };
+  combined: {
+    taxableIncome: number;
+    federalOwed: number;       // on W2 + 1099 together
+    stateOwed: number;
+    totalOwed: number;         // federal + SE + state (FICA already exact)
+    totalWithheld: number;     // federal + state withheld from wages
+  };
+  /** Positive = still owed. Negative = expected refund. */
+  balance: number;
+  /** What to reserve — the balance when it's owed, else zero. */
+  setAsideNeeded: number;
+}
+
+export function reconcileTaxYear(i: TaxYearInput): TaxYearReconciliation {
+  const months = Math.max(0, Math.min(12, i.w2MonthsWorked));
+  const gross = Math.max(0, i.w2MonthlyGross) * months;
+  const net1099 = Math.max(0, i.annual1099Net);
+  const std = STD_DEDUCTION[i.filing];
+  const rate = i.stateRatePct / 100;
+
+  // Payroll withholds as if the current monthly wage runs all twelve months.
+  const annualised = Math.max(0, i.w2MonthlyGross) * 12;
+  const annualisedFederal = federalTax(Math.max(0, annualised - std), i.filing);
+  const federalWithheld = months > 0 ? (annualisedFederal / 12) * months : 0;
+  const ficaWithheld = Math.min(gross, SE.wageBase) * 0.062 + gross * 0.0145;
+  const stateWithheld = gross * rate;
+
+  const seTax = selfEmploymentTax(net1099, gross);
+  const seDeduction = seTax / 2; // half of SE tax is above-the-line
+
+  const taxableIncome = Math.max(0, gross + net1099 - seDeduction - std);
+  const federalOwed = federalTax(taxableIncome, i.filing);
+  const stateOwed = (gross + net1099) * rate;
+
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+
+  // Totals are built from the ROUNDED parts, so the breakdown adds up exactly as
+  // displayed. Rounding the unrounded sum instead leaves the column off by a
+  // cent, which reads as a bug in a screen whose whole job is showing the parts.
+  const federalOwedR = r2(federalOwed);
+  const seTaxR = r2(seTax);
+  const stateOwedR = r2(stateOwed);
+  const federalWithheldR = r2(federalWithheld);
+  const stateWithheldR = r2(stateWithheld);
+
+  const totalOwed = r2(federalOwedR + seTaxR + stateOwedR);
+  const totalWithheld = r2(federalWithheldR + stateWithheldR);
+  const balance = r2(totalOwed - totalWithheld);
+
+  return {
+    w2: { gross: r2(gross), federalWithheld: federalWithheldR, ficaWithheld: r2(ficaWithheld), stateWithheld: stateWithheldR },
+    selfEmployed: { net: r2(net1099), seTax: seTaxR },
+    combined: {
+      taxableIncome: r2(taxableIncome), federalOwed: federalOwedR, stateOwed: stateOwedR,
+      totalOwed, totalWithheld,
+    },
+    balance,
+    setAsideNeeded: Math.max(0, balance),
+  };
+}
+
 // ---- Quarterly estimated-payment schedule (tax year 2026) ----
 export const QUARTERLY = [
   { label: 'Q1', dueISO: '2026-04-15' },

@@ -1,79 +1,19 @@
 import React, { useState } from 'react';
 import { ScrollView, View, Text, StyleSheet, Pressable } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
-import { colors, money } from '../theme';
+import { colors, fonts, money } from '../theme';
 import { Card, Money, SectionHead, HBar } from '../components/ui';
+import { CategoryGlyph } from '../components/CategoryGlyph';
 import { GoalEditor } from '../components/GoalEditor';
 import { useData } from '../data/DataContext';
 import { displayName } from '../types';
 import { goalCurrent, goalMonthly } from '../logic/goals';
 import type { Goal } from '../db';
 
-// ---------- inline icons (ported from the prototype's SVG paths) ----------
-
-interface IconProps { color: string }
-
-function ShieldIcon({ color }: IconProps) {
-  return (
-    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-      <Path
-        d="M12 3l7 3v5c0 4.2-2.9 6.9-7 8-4.1-1.1-7-3.8-7-8V6l7-3z"
-        stroke={color}
-        strokeWidth={1.7}
-        strokeLinejoin="round"
-      />
-    </Svg>
-  );
-}
-
-function HouseIcon({ color }: IconProps) {
-  return (
-    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-      <Path
-        d="M4 11l8-6 8 6M6 10v9h12v-9"
-        stroke={color}
-        strokeWidth={1.7}
-        strokeLinejoin="round"
-      />
-    </Svg>
-  );
-}
-
-function StarIcon({ color }: IconProps) {
-  return (
-    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-      <Path
-        d="M12 4l2.3 4.7 5.2.8-3.8 3.6.9 5.1L12 15.8 7.4 18.2l.9-5.1L4.5 9.5l5.2-.8L12 4z"
-        stroke={color}
-        strokeWidth={1.6}
-        strokeLinejoin="round"
-      />
-    </Svg>
-  );
-}
-
-function BarChartIcon({ color }: IconProps) {
-  return (
-    <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
-      <Path
-        d="M5 19V9M12 19V5M19 19v-7"
-        stroke={color}
-        strokeWidth={1.8}
-        strokeLinecap="round"
-      />
-    </Svg>
-  );
-}
-
-const GOAL_GLYPHS: Array<React.ComponentType<IconProps>> = [ShieldIcon, HouseIcon, StarIcon];
-
 // ---------- helpers ----------
 
 const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const fmtMonth = (iso: string): string => `${MONTH_ABBR[Number(iso.split('-')[1]) - 1]} ${iso.split('-')[0]}`;
-
-/** ~14% opacity tint of a #RRGGBB color for the icon square background. */
-const tint = (hex: string): string => `${hex}24`;
 
 /** "Done ~Mar 2027" / "10+ yrs" / "Reached 🎉" projection for a goal's footer. */
 function completionLabel(current: number, target: number, monthly: number, today: Date): string {
@@ -85,13 +25,35 @@ function completionLabel(current: number, target: number, monthly: number, today
   return `Done ~${MONTH_ABBR[done.getMonth()]} ${done.getFullYear()}`;
 }
 
+function PencilGlyph({ color }: { color: string }) {
+  return (
+    <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M17 3.5l3.5 3.5L8 19.5 3.5 20.5 4.5 16 17 3.5z"
+        stroke={color}
+        strokeWidth={1.8}
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}
+
+/** "Jul 28" from an ISO date. */
+const shortDay = (iso: string): string => {
+  const [, m, d] = iso.split('-').map(Number);
+  return m && d ? `${MONTH_ABBR[m - 1]} ${d}` : iso;
+};
+
 // ---------- screen ----------
 
 export function GoalsScreen() {
-  const { goals, accounts, recurringTransfers, breakdown, paycheckConfig, today } = useData();
+  const { goals, accounts, recurringTransfers, depositTxns, breakdown, paycheckConfig, today } = useData();
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorGoal, setEditorGoal] = useState<Goal | null>(null);
   const openEditor = (g: Goal | null) => { setEditorGoal(g); setEditorOpen(true); };
+  // Which goal is expanded to show its deposit history (tap toggles; the
+  // pencil is the editor now — editing was demoted from the whole-card tap).
+  const [expanded, setExpanded] = useState<string | null>(null);
 
   const investGoals = goals.filter((g) => g.kind === 'goal');
   const retirement = goals.find((g) => g.kind === 'retirement');
@@ -106,40 +68,76 @@ export function GoalsScreen() {
         <SectionHead title="Investment goals" action="+ New" onAction={() => openEditor(null)} />
       </View>
 
-      {investGoals.map((g, i) => {
-        const Glyph = GOAL_GLYPHS[i % GOAL_GLYPHS.length];
+      {investGoals.map((g) => {
         const linked = g.accountId ? accounts.find((a) => a.id === g.accountId) ?? null : null;
-        const cur = goalCurrent(g, accounts);
-        const mo = goalMonthly(g, cur, recurringTransfers, today);
+        // deposits + today are required for contributions mode; without them it
+        // sums an empty list and every such goal reads $0.
+        const cur = goalCurrent(g, accounts, depositTxns, today);
+        const mo = goalMonthly(g, cur, recurringTransfers, today, depositTxns);
         const pct = g.target > 0 ? (cur / g.target) * 100 : 0;
-        const src = g.targetDate ? ` · by ${fmtMonth(g.targetDate)}` : g.contributionKey ? ' · auto' : '';
+        // The date lives ONCE, in the footer — the sub line only carries how it's funded.
+        const src = g.contributionKey ? ' · AUTO' : '';
         const done = g.targetDate ? (cur >= g.target ? 'Reached 🎉' : `Target ${fmtMonth(g.targetDate)}`) : completionLabel(cur, g.target, mo, today);
+        const open = expanded === g.id;
+        // Inflows into the linked account, newest first — the deposits this
+        // goal's progress is actually made of.
+        const deps = g.accountId
+          ? depositTxns.filter((t) => t.accountId === g.accountId && t.amount < 0).slice(-5).reverse()
+          : [];
         return (
-          <Pressable key={g.id} onPress={() => openEditor(g)}>
+          <Pressable key={g.id} onPress={() => setExpanded(open ? null : g.id)}>
           <Card style={styles.goalCard}>
             <View style={styles.headRow}>
-              <View style={[styles.iconSq, { backgroundColor: tint(g.color) }]}>
-                <Glyph color={g.color} />
-              </View>
+              <CategoryGlyph name={g.name} size={20} />
               <View style={styles.headMid}>
                 <Text style={styles.goalName} numberOfLines={1}>{g.name}</Text>
                 <Text style={styles.goalSub} numberOfLines={1}>
-                  <Money>{money(mo, { sign: true })}</Money> / mo{src}{linked ? ` · ${displayName(linked)}` : ''}
+                  {money(mo, { sign: true })}/MO{src}{linked ? ` · ${displayName(linked).toUpperCase()}` : ''}
                 </Text>
               </View>
-              <Text style={[styles.goalPct, { color: g.color }]}>{Math.round(pct)}%</Text>
+              <Text style={styles.goalPct}>{Math.round(pct)}%</Text>
+              <Pressable
+                hitSlop={10}
+                onPress={(e) => { e.stopPropagation(); openEditor(g); }}
+                style={({ pressed }) => [styles.pencil, pressed && styles.pencilPressed]}
+              >
+                <PencilGlyph color={colors.inkSoft} />
+              </Pressable>
             </View>
             <View style={styles.barWrap}>
-              <HBar pct={pct} color={g.color} track={colors.line} height={8} />
+              <HBar pct={pct} height={3.5} />
             </View>
             <View style={styles.foot}>
               <Text style={styles.footText}>
                 <Money style={styles.footBold}>{money(cur)}</Money>
-                {' of '}
+                {' OF '}
                 <Money>{money(g.target)}</Money>
               </Text>
-              <Text style={styles.footText}>{done}</Text>
+              <Text style={styles.footText}>{done.toUpperCase()}</Text>
             </View>
+
+            {open ? (
+              <View style={styles.depBox}>
+                {deps.length > 0 ? (
+                  <>
+                    <Text style={styles.depLabel}>RECENT DEPOSITS{linked ? ` · ${displayName(linked).toUpperCase()}` : ''}</Text>
+                    {deps.map((d) => (
+                      <View key={d.id} style={styles.depRow}>
+                        <Text style={styles.depDate}>{shortDay(d.date)}</Text>
+                        <Text style={styles.depName} numberOfLines={1}>{d.merchant || d.name}</Text>
+                        <Money style={styles.depAmt}>+{money(Math.abs(d.amount))}</Money>
+                      </View>
+                    ))}
+                  </>
+                ) : (
+                  <Text style={styles.depEmpty}>
+                    {g.accountId
+                      ? 'No deposits into this account yet.'
+                      : 'Not linked to an account — tap the pencil to link one and progress tracks itself.'}
+                  </Text>
+                )}
+              </View>
+            ) : null}
           </Card>
           </Pressable>
         );
@@ -150,24 +148,22 @@ export function GoalsScreen() {
           <SectionHead title="Retirement" />
           <Card style={styles.goalCard}>
             <View style={styles.headRow}>
-              <View style={[styles.iconSq, { backgroundColor: colors.mintBg }]}>
-                <BarChartIcon color={retirement.color} />
-              </View>
+              <CategoryGlyph name="retirement" size={20} />
               <View style={styles.headMid}>
                 <Text style={styles.goalName} numberOfLines={1}>{retirement.name}</Text>
                 <Text style={styles.goalSub}>
-                  +<Money>{money(breakdown.contrib)}</Money>/mo + {paycheckConfig.matchPct}% match
+                  +{money(breakdown.contrib)}/MO + {paycheckConfig.matchPct}% MATCH
                 </Text>
               </View>
-              <Money style={[styles.goalPct, { color: retirement.color }]}>
+              <Money style={styles.goalPct}>
                 {money(retirement.current)}
               </Money>
             </View>
             <View style={[styles.foot, styles.retFoot]}>
               <Text style={styles.footText}>
-                Contributing <Text style={styles.footBold}>{paycheckConfig.contribPct}%</Text> of salary
+                CONTRIBUTING <Text style={styles.footBold}>{paycheckConfig.contribPct}%</Text> OF SALARY
               </Text>
-              <Text style={styles.footText}>Adjust in Paycheck →</Text>
+              <Text style={styles.footText}>ADJUST IN PAYCHECK →</Text>
             </View>
           </Card>
         </>
@@ -181,18 +177,26 @@ export function GoalsScreen() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.ground },
   content: { paddingHorizontal: 16, paddingBottom: 24 },
-  // Prototype pulls the first section head up to 8px (SectionHead's own marginTop is 18).
   firstHead: { marginTop: -10 },
   goalCard: { paddingVertical: 15, paddingHorizontal: 16, marginBottom: 11 },
-  headRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  iconSq: { width: 34, height: 34, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  headRow: { flexDirection: 'row', alignItems: 'center', gap: 11 },
   headMid: { flex: 1, minWidth: 0 },
-  goalName: { fontSize: 14.5, fontWeight: '700', color: colors.ink },
-  goalSub: { fontSize: 11.5, fontWeight: '500', color: colors.greige, marginTop: 2 },
-  goalPct: { fontSize: 15, fontWeight: '700' },
+  goalName: { fontSize: 16.5, fontFamily: fonts.serif, color: colors.ink, letterSpacing: -0.1 },
+  goalSub: { fontSize: 10.5, fontFamily: fonts.mono, color: colors.inkSoft, marginTop: 4, letterSpacing: 0.5 },
+  goalPct: { fontSize: 16.5, fontFamily: fonts.serif, color: colors.ink, fontVariant: ['tabular-nums'] },
   barWrap: { marginTop: 12 },
-  foot: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 },
+  foot: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 9 },
   retFoot: { marginTop: 11 },
-  footText: { fontSize: 11.5, fontWeight: '500', color: colors.inkSoft },
-  footBold: { color: colors.ink, fontWeight: '700' },
+  footText: { fontSize: 10.5, fontFamily: fonts.mono, color: colors.faint, letterSpacing: 0.5 },
+  footBold: { color: colors.ink, fontWeight: '700', fontSize: 11.5 },
+
+  pencil: { padding: 5, marginLeft: 2 },
+  pencilPressed: { opacity: 0.5 },
+  depBox: { marginTop: 12, borderTopWidth: 1, borderTopColor: colors.lineSoft, paddingTop: 10 },
+  depLabel: { fontSize: 9.5, fontFamily: fonts.mono, letterSpacing: 1.2, color: colors.faint, marginBottom: 6 },
+  depRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 5.5 },
+  depDate: { fontSize: 12, fontWeight: '600', color: colors.inkSoft, width: 46 },
+  depName: { flex: 1, fontSize: 13, fontWeight: '500', color: colors.inkMid },
+  depAmt: { fontSize: 13, fontFamily: fonts.serif, color: colors.good, fontVariant: ['tabular-nums'] },
+  depEmpty: { fontSize: 12.5, fontWeight: '500', color: colors.inkSoft, lineHeight: 17 },
 });

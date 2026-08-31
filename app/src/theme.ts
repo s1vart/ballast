@@ -1,103 +1,87 @@
-// Ballast design tokens — ported from the approved prototype
-// (Runway light style + Envelopes category colors).
+// Dashboard design tokens — "Folio" editorial monochrome.
+// Ivory ground, ink everything, hairline borders, serif numerals, mono labels.
+// COLOR MEANS MONEY ONLY: green = money in, red = money out. Every legacy
+// accent token (teal, indigo, blue…) is deliberately remapped onto ink/neutrals
+// so older components fall in line without individual edits.
+
+import { Platform } from 'react-native';
 
 export const colors = {
-  ground: '#F6F7F9',
+  ground: '#F7F5F0',
   card: '#FFFFFF',
-  ink: '#0E1726',
-  inkMid: '#5C6472',
-  inkSoft: '#6B7280',
-  greige: '#8A8578',
-  faint: '#A7A294',
-  line: '#EEF0F2',
-  lineSoft: '#F2F3F5',
-  teal: '#0E5B57',
-  tealBright: '#7FE7C4',
-  mintBg: '#E7F4EC',
-  good: '#1C8C55',
-  bad: '#D0603F',
-  warn: '#E9A23B',
-  indigo: '#5A51C8',
-  blue: '#2D6FB8',
-  blueBg: '#EAF2FB',
-  greenBg: '#E9F5EF',
-  green: '#137A54',
-  badBg: '#FAECE7',
-  scrim: 'rgba(14,23,38,0.42)',
+  ink: '#17140D',
+  inkMid: '#4A463B',
+  inkSoft: '#6E6A60',
+  greige: '#6E6A60',
+  faint: '#ABA699',
+  line: '#E7E3D9',
+  lineSoft: '#F0EDE5',
+  track: '#EBE8DF',
+  // money — the only real color in the app
+  good: '#177245',
+  bad: '#B3261E',
+  badBg: '#F3E4E2',
+  warn: '#8F6A24',
+  // legacy accents, all folded into the monochrome scheme
+  teal: '#17140D',
+  tealBright: '#17140D',
+  mintBg: '#F0EDE5',
+  indigo: '#17140D',
+  blue: '#17140D',
+  blueBg: '#F0EDE5',
+  green: '#177245',
+  greenBg: '#F0EDE5',
+  scrim: 'rgba(23,20,13,0.45)',
 } as const;
 
-// Per-category palette (ring color, track background, text tint) — from Envelopes.
+// Typography: serif carries numerals + titles, mono carries micro-labels.
+// (Custom Android fonts ignore fontWeight — always pair fontFamily serif
+// styles WITHOUT a fontWeight so the real face renders.)
+export const fonts = {
+  serif: 'SourceSerif4_600SemiBold',
+  serifReg: 'SourceSerif4_400Regular',
+  mono: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+} as const;
+
+// Category "palette" — monochrome now; glyphs differentiate categories instead
+// of color (see components/CategoryGlyph). Kept for API compatibility.
+const MONO = { c: colors.ink, track: colors.track, tx: colors.ink };
 export const categoryPalette: Record<string, { c: string; track: string; tx: string }> = {
-  groceries: { c: '#639922', track: '#EAF3DE', tx: '#3B6D11' },
-  dining: { c: '#D85A30', track: '#FAECE7', tx: '#993C1D' },
-  transport: { c: '#378ADD', track: '#E6F1FB', tx: '#185FA5' },
-  shopping: { c: '#7F77DD', track: '#EEEDFE', tx: '#3C3489' },
-  entertainment: { c: '#1D9E75', track: '#E1F5EE', tx: '#0F6E56' },
-  health: { c: '#D4537E', track: '#FBEAF0', tx: '#993556' },
+  groceries: MONO, dining: MONO, transport: MONO, shopping: MONO, entertainment: MONO, health: MONO,
 };
 
-const PALETTE_CYCLE = Object.values(categoryPalette);
-
-/** Stable palette for any envelope id: known ids get their classic color,
- *  user-created ones hash into the cycle so each keeps a consistent color. */
-export function paletteFor(id: string): { c: string; track: string; tx: string } {
-  if (categoryPalette[id]) return categoryPalette[id];
-  let h = 0;
-  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
-  return PALETTE_CYCLE[h % PALETTE_CYCLE.length];
+export function paletteFor(_id: string): { c: string; track: string; tx: string } {
+  return MONO;
 }
 
-// Card-tile colors (deep, so white text/logo reads on them).
+/** User-picked accent colors are retired visually — everything reads ink. */
+export function ringPalette(_hex: string): { c: string; track: string; tx: string } {
+  return MONO;
+}
+
+// Editor swatches (kept so existing pickers still render; values persist in the
+// DB but no longer drive the UI).
 export const CARD_COLORS = [
-  '#1A1D29', // graphite/black (metal cards — Venture X)
-  '#1E3A8A', // deep blue (Prime/Chase, Amex Blue)
-  '#0E5B57', // Ballast teal
-  '#7A1F2B', // burgundy
-  '#1E3A2A', // forest
-  '#4B2E83', // purple
-  '#B45309', // amber/bronze
-  '#334155', // slate
-  '#0B4A6F', // ocean
-  '#5B2A1E', // rust
-  '#2E7D5B', // emerald
-  '#6B2D5B', // plum
-  '#3A2E1E', // espresso
-  '#25455B', // steel
+  '#17140D', '#4A463B', '#6E6A60', '#ABA699',
 ] as const;
 
-// Accent colors for goals + envelopes (readable as an icon/ring tint on light bg).
 export const ACCENT_COLORS = [
-  '#1C8C55', '#2E7D5B', '#0E5B57', '#2D6FB8', '#0B7EA8', '#2563EB',
-  '#7F77DD', '#7C3AED', '#D4537E', '#DB2777', '#E9A23B', '#D9822B',
-  '#C2410C', '#B45309', '#4B5563', '#0F766E',
+  '#17140D', '#4A463B', '#6E6A60', '#ABA699', '#177245', '#B3261E',
 ] as const;
 
-/** Ring/icon palette from a user-picked accent color (fill / tint track / text). */
-export function ringPalette(hex: string): { c: string; track: string; tx: string } {
-  return { c: hex, track: hex + '22', tx: hex };
+export function guessCardColor(_text: string): string {
+  return '#17140D';
 }
 
-/** Best-guess card color from the issuer/name so cards look distinct out of the box;
- *  the user can override it. */
-export function guessCardColor(text: string): string {
-  const t = text.toLowerCase();
-  if (t.includes('venture') || t.includes('capital one')) return '#1A1D29';
-  if (t.includes('prime') || t.includes('amazon') || t.includes('chase')) return '#1E3A8A';
-  if (t.includes('costco') || t.includes('citi')) return '#334155';
-  if (t.includes('amex') || t.includes('american express')) return '#1E5F8A';
-  if (t.includes('discover')) return '#B45309';
-  return '#1A1D29';
-}
-
-export const radius = { card: 18, hero: 20, pill: 999, sheet: 22 } as const;
+export const radius = { card: 18, hero: 18, pill: 999, sheet: 22 } as const;
 
 export const shadow = {
   card: {
-    shadowColor: '#0F172A',
-    shadowOpacity: 0.08,
+    shadowColor: '#17140D',
+    shadowOpacity: 0.05,
     shadowRadius: 3,
     shadowOffset: { width: 0, height: 1 },
-    elevation: 2,
+    elevation: 1,
   },
 } as const;
 

@@ -1,18 +1,24 @@
 {
   "expo": {
-    "name": "Ballast",
+    "name": "Dashboard",
     "slug": "ballast",
     "scheme": "ballast",
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
     "newArchEnabled": true,
+    "icon": "./assets/icon.png",
     "ios": {
       "bundleIdentifier": "io.github.s1vart.ballast",
       "supportsTablet": true
     },
     "android": {
-      "package": "io.github.s1vart.ballast"
+      "package": "io.github.s1vart.ballast",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "monochromeImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#F7F5F0"
+      }
     },
     "plugins": [
       "expo-sqlite",
@@ -23,7 +29,24 @@
             "minSdkVersion": 26
           }
         }
-      ]
-    ]
+      ],
+      "expo-font"
+    ],
+    "owner": "sivart4",
+    "extra": {
+      "eas": {
+        "projectId": "2933de25-746b-433c-bd4b-89577077df85"
+      }
+    },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/2933de25-746b-433c-bd4b-89577077df85",
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      },
+      "enabled": false
+    }
   }
 }

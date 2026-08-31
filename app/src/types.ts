@@ -8,9 +8,12 @@ export interface Account {
   mask?: string | null;
   balance: number | null;    // depository: cash on hand; credit: amount OWED
   institution?: string | null;
+  itemId?: string | null;    // Plaid item this account belongs to (null for manual)
   source: AccountSource;
   nickname?: string | null;  // user override for the display name
   color?: string | null;     // user-picked card/tile color (null = auto by issuer)
+  sortOrder?: number | null; // user drag/reorder position (null = unset, sorts last)
+  hidden?: number;           // 0/1 — user hid it (e.g. unfunded account they don't use)
 }
 
 // What the backend /accounts endpoint returns for Plaid-linked accounts.
