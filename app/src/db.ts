@@ -1,4 +1,5 @@
 import * as SQLite from 'expo-sqlite';
+import { isRetirement } from './types';
 import type { Account, PlaidAccount } from './types';
 import type { PaycheckConfig, Recurring } from './logic/finance';
 import type { Filing } from './logic/tax';
@@ -289,6 +290,23 @@ async function openAndInit(): Promise<SQLite.SQLiteDatabase> {
   await addColumnIfMissing(db, 'categories', 'color', 'TEXT'); // user-picked envelope color (else auto)
   await addColumnIfMissing(db, 'goals', 'targetDate', 'TEXT'); // deadline mode: compute monthly from a target date
   await addColumnIfMissing(db, 'goals', 'trackMode', "TEXT NOT NULL DEFAULT 'balance'"); // balance vs contributions
+  // A goal linked to an IRA has to measure CONTRIBUTIONS, not balance: the cap is
+  // on what you put in, so market growth and last year's balance read as progress
+  // toward this year's limit and the goal shows as nearly done while there is
+  // still room to contribute. trackMode defaults to 'balance' for every goal
+  // including those ones, and only a toggle most users never find moved it — so
+  // a Roth goal reported its ~$3,700 balance where the answer was the ~$3,100
+  // actually paid in. Backfill it from the linked account instead of asking.
+  for (const g of await db.getAllAsync<{ id: string }>(
+    `SELECT g.id FROM goals g JOIN accounts a ON a.id = g.accountId WHERE g.trackMode = 'balance';`
+  )) {
+    const a = await db.getFirstAsync<Account>(
+      'SELECT a.* FROM accounts a JOIN goals g ON g.accountId = a.id WHERE g.id=?;', [g.id]
+    );
+    if (a && isRetirement(a)) {
+      await db.runAsync("UPDATE goals SET trackMode='contributions' WHERE id=?;", [g.id]);
+    }
+  }
   await addColumnIfMissing(db, 'recurring', 'sourceKey', 'TEXT'); // live-track a subscription from its own charges
   // Backfill the link for entries created before the column existed. Their name
   // is already the merchant name, which is exactly what charge detection keys

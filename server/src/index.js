@@ -318,7 +318,18 @@ app.post('/transactions/commit', async (req, res) => {
 //    through one path. Cash in/out is reported as a transfer: it's real movement
 //    worth seeing in the feed, but it is not discretionary spending and must
 //    never land in a budget envelope.
-const INVESTMENT_WINDOW_DAYS = 90;
+//    The window has to reach the start of the current calendar year. A
+//    contributions-mode goal sums what went IN this tax year — that is what a
+//    Roth's cap is on — so a 90-day window reported only the last quarter of the
+//    year's contributions. And because the window only ever moves forward, the
+//    ones before it were never fetched and never would be: the shortfall was
+//    permanent, not just stale.
+//
+//    400 days, not 365, for two reasons: on December 31 January 1 is already 364
+//    days back, and monthlyDepositsInto samples the last 3 complete months, which
+//    in early January reaches into the prior year. Costs no extra Plaid calls —
+//    the page size is 500 and this is one item's brokerage activity.
+const INVESTMENT_WINDOW_DAYS = 400;
 
 function trimInvestmentTxn(t) {
   // Plaid signs investment amounts like transactions: positive = cash debited,

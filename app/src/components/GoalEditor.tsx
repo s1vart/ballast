@@ -4,7 +4,7 @@ import { colors, money, ACCENT_COLORS } from '../theme';
 import { BottomSheet, Field, Chip, PrimaryButton, DangerButton } from './sheets';
 import { useFeedback } from './Feedback';
 import { useData } from '../data/DataContext';
-import { isLiability, displayName } from '../types';
+import { isLiability, isRetirement, displayName } from '../types';
 import { contributionFor } from '../logic/recurringTransfers';
 import { requiredMonthly } from '../logic/goals';
 import type { Goal } from '../db';
@@ -38,6 +38,9 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
   const [contributionKey, setContributionKey] = useState<string | null>(null);
   const [mode, setMode] = useState<ContribMode>('amount');
   const [trackMode, setTrackMode] = useState<'balance' | 'contributions'>('balance');
+  // Only an explicit tap on the chips counts as a choice. Until then, linking a
+  // retirement account picks the mode, because that is the mode an IRA needs.
+  const [trackTouched, setTrackTouched] = useState(false);
   const [targetDate, setTargetDate] = useState<string>(toIso(today.getFullYear() + 1, today.getMonth() + 1));
 
   const nextMonthIso = addMonthsIso(toIso(today.getFullYear(), today.getMonth() + 1), 1); // earliest allowed target
@@ -56,6 +59,7 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
     setContributionKey(goal?.contributionKey ?? null);
     setMode(goal?.targetDate ? 'date' : goal?.contributionKey ? 'auto' : 'amount');
     setTrackMode(goal?.trackMode ?? 'balance');
+    setTrackTouched(goal != null);
     setTargetDate(goal?.targetDate ?? toIso(today.getFullYear() + 1, today.getMonth() + 1));
   }
 
@@ -103,8 +107,8 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
 
       <Text style={styles.section}>Progress measured by</Text>
       <View style={styles.chips}>
-        <Chip label="Account balance" selected={trackMode === 'balance'} onPress={() => setTrackMode('balance')} />
-        <Chip label="Contributions" selected={trackMode === 'contributions'} onPress={() => setTrackMode('contributions')} />
+        <Chip label="Account balance" selected={trackMode === 'balance'} onPress={() => { setTrackTouched(true); setTrackMode('balance'); }} />
+        <Chip label="Contributions" selected={trackMode === 'contributions'} onPress={() => { setTrackTouched(true); setTrackMode('contributions'); }} />
       </View>
       <Text style={styles.note}>
         {trackMode === 'contributions'
@@ -116,7 +120,10 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
       <View style={styles.chips}>
         <Chip label="Manual number" selected={accountId === null} onPress={() => setAccountId(null)} />
         {assets.map((a) => (
-          <Chip key={a.id} label={displayName(a)} selected={accountId === a.id} onPress={() => setAccountId(a.id)} />
+          <Chip key={a.id} label={displayName(a)} selected={accountId === a.id} onPress={() => {
+            setAccountId(a.id);
+            if (!trackTouched) setTrackMode(isRetirement(a) ? 'contributions' : 'balance');
+          }} />
         ))}
       </View>
       {linkedAcct ? (
