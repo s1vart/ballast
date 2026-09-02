@@ -363,18 +363,30 @@ app.post('/transactions/commit', async (req, res) => {
 //    through one path. Cash in/out is reported as a transfer: it's real movement
 //    worth seeing in the feed, but it is not discretionary spending and must
 //    never land in a budget envelope.
-//    The window has to reach the start of the current calendar year. A
-//    contributions-mode goal sums what went IN this tax year — that is what a
-//    Roth's cap is on — so a 90-day window reported only the last quarter of the
-//    year's contributions. And because the window only ever moves forward, the
-//    ones before it were never fetched and never would be: the shortfall was
-//    permanent, not just stale.
+//    The start date is DERIVED from what reads this, not a rolling day count. A
+//    90-day window reported only the last quarter of the year's contributions to
+//    a contributions-mode goal, and because a rolling window only ever moves
+//    forward, the rows before it were never fetched and never would be — the
+//    shortfall was permanent, not stale. A $100 January deposit went missing that
+//    way for eight months.
 //
-//    400 days, not 365, for two reasons: on December 31 January 1 is already 364
-//    days back, and monthlyDepositsInto samples the last 3 complete months, which
-//    in early January reaches into the prior year. Costs no extra Plaid calls —
-//    the page size is 500 and this is one item's brokerage activity.
-const INVESTMENT_WINDOW_DAYS = 400;
+//    A fixed day count fixes today's symptom and leaves the trap: nothing ties
+//    the number to the requirement, so if the goal logic changes the coverage
+//    silently stops matching and it fails the same quiet way. So take whichever
+//    is earlier of the two things that actually consume this:
+//      - January 1 of the current year — goalCurrent sums the calendar year;
+//      - four months back — monthlyDepositsInto samples 3 COMPLETE months, plus
+//        the partial current one, which in early January crosses into last year.
+//
+//    Known gap, not addressed here: an IRA contribution for tax year Y can be
+//    made until April 15 of Y+1, and goalCurrent buckets purely by calendar date,
+//    so a March deposit earmarked for the prior year lands in the wrong bucket.
+function investmentWindowStart(end) {
+  const jan1 = new Date(Date.UTC(end.getUTCFullYear(), 0, 1));
+  const sample = new Date(end);
+  sample.setUTCMonth(sample.getUTCMonth() - 4);
+  return jan1 < sample ? jan1 : sample;
+}
 
 function trimInvestmentTxn(t) {
   // Plaid signs investment amounts like transactions: positive = cash debited,
@@ -400,8 +412,7 @@ function trimInvestmentTxn(t) {
 
 app.get('/investments/transactions', async (_req, res) => {
   const end = new Date();
-  const start = new Date(end);
-  start.setDate(start.getDate() - INVESTMENT_WINDOW_DAYS);
+  const start = investmentWindowStart(end);
   const ymd = (d) => d.toISOString().slice(0, 10);
 
   const added = [], errors = [];
