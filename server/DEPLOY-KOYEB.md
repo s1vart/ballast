@@ -1,7 +1,20 @@
-# Deploying the Ballast API to Koyeb (free, always-on)
+# Deploying the Ballast API to Koyeb (always-on)
 
 Goal: run the backend in the cloud so the phone reaches it without your Mac +
-`adb reverse`. Koyeb's free "Hobby" instance is always-on and needs no credit card.
+`adb reverse`.
+
+> **This file used to say "free, no credit card". That is no longer true.** Koyeb
+> still has a free instance type, but signup now generally asks for a card to
+> verify you are human — a $29 pre-authorization that is immediately voided.
+>
+> **You probably don't need this.** The phone reaches the server over Tailscale
+> already, which is the whole reason `syncAll` is best-effort. Cloud hosting only
+> buys you uptime when the machine running the server is off.
+>
+> If something on the public internet has to reach in — the Plaid webhook is the
+> only such case — publish just that one path with **Tailscale Funnel** instead of
+> moving the whole server to a host that wants a card. See "Plaid webhooks"
+> below.
 
 Koyeb's filesystem is **ephemeral** (wiped on every redeploy), so we keep the
 encrypted token store in a free **Upstash Redis** database instead of `data.json`.
@@ -63,3 +76,26 @@ so the app runs without Metro. (Handled in the app-side untethering step.)
 - **Security:** Upstash only ever stores the *encrypted* blob; `DATA_KEY` lives only
   in Koyeb's env, so the KV provider can't read your bank tokens.
 - Redeploys are safe now — tokens live in Upstash, not on Koyeb's disk.
+
+---
+
+## Plaid webhooks without a cloud host
+
+`PLAID_WEBHOOK_URL` needs a public HTTPS origin. Funnel gives you one, free, on
+the machine already running the server, with a stable `*.ts.net` hostname:
+
+```
+tailscale funnel --bg 8080
+```
+
+That publishes the whole API. It is still behind `API_KEY` and the brute-force
+lockout, but the smaller move is to publish only the webhook path — Funnel
+supports `--set-path`, e.g. `tailscale funnel --bg --set-path=/plaid 8080`.
+**Verify how your Tailscale version rewrites the prefix before relying on it:**
+if `--set-path` strips `/plaid` before proxying, the public URL and the route the
+server actually serves no longer line up, and Plaid's deliveries 404 silently.
+Send a test webhook from the Plaid dashboard and confirm the server logs
+`webhook: ... marked dirty` before trusting it.
+
+Funnel requires MagicDNS and HTTPS certificates enabled for the tailnet, and the
+`funnel` node attribute granted in the tailnet policy file.

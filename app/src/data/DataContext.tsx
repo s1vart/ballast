@@ -16,7 +16,7 @@ import { budgetPeriodFor, daysLeftInPeriod, BudgetPeriod } from '../logic/budget
 import { normName } from '../logic/merchants';
 import { findSelfTransferPairs, findSelfTransferPairsDetailed } from '../logic/transfers';
 import { goalCurrent, goalMonthly, monthlyDepositsInto, resolveGoalAccountId } from '../logic/goals';
-import { fetchPlaidAccounts, fetchTxnSync, fetchInvestmentTxns, commitTxnSync, SyncError, ItemStatus } from '../api';
+import { fetchPlaidAccounts, fetchTxnSync, fetchInvestmentTxns, commitTxnSync, forceRefresh, SyncError, ItemStatus } from '../api';
 import { connectBank, repairBank } from '../plaidLink';
 
 export interface TaxSummary {
@@ -248,10 +248,23 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       } catch { /* first run / empty db */ }
       try { await db.recategorize(); } catch { /* first run / empty db */ }
       await refresh();
+      let forced = false;
       for (const delay of [0, 2500, 5000, 10000, 20000, 30000]) {
         if (!alive) return;
         if (delay) await new Promise((r) => setTimeout(r, delay));
         if (!alive) return;
+        // Ask the banks for new data BEFORE reading Plaid's copy of it. Every
+        // other call in the app reads that cache, so without this a launch could
+        // only ever show what Plaid last pulled on its own schedule — the reason
+        // the app looked stale until a manual sync that was, in fact, no fresher.
+        //
+        // Once per launch, never on the 90s poll: it costs money per item. The
+        // server throttles it per item on top, and skips any item a webhook has
+        // already reported. A failure here is not fatal — the sync below still
+        // returns the cached data, which is what we had before.
+        if (!forced) {
+          try { await forceRefresh(); forced = true; } catch { /* server not reachable yet */ }
+        }
         if (await syncAll()) return; // first successful sync wins
       }
     })();
@@ -295,6 +308,10 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const setCategoryLimit = useCallback(async (id: string, limit: number) => { await db.setCategoryLimit(id, limit); await refresh(); }, [refresh]);
   const setBudgets = useCallback(async (limits: Record<string, number>) => { await db.setCategoryLimits(limits); await refresh(); }, [refresh]);
   const syncBank = useCallback(async () => {
+    // An explicit tap means "get me the real number now", so this bypasses the
+    // server's per-item throttle. Plaid's own rate limit still applies and comes
+    // back as a skip, not an error.
+    try { await forceRefresh(true); } catch { /* fall through to the cached read */ }
     const r = await fetchPlaidAccounts();
     await db.upsertAccounts(r.accounts, { okItemIds: r.okItems, partial: r.errors.length > 0, serverHasItems: r.items.length > 0 });
     await refresh();

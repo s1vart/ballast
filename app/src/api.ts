@@ -67,6 +67,22 @@ export const fetchTxnSync = (): Promise<{ added: RawTxn[]; modified: RawTxn[]; r
 export const commitTxnSync = (cursors: Record<string, string>): Promise<{ committed: number }> =>
   req('/transactions/commit', { method: 'POST', body: JSON.stringify({ cursors }) });
 
+/** Force the banks to hand Plaid new data, instead of reading the cache Plaid
+ *  already has. Metered, so the server throttles it per item and skips items a
+ *  webhook has already reported. Balances are live the moment this returns;
+ *  transactions and brokerage activity land on a LATER sync, because Plaid
+ *  fetches those asynchronously and tells us via webhook when they're ready.
+ *
+ *  `force` = the user asked, so bypass the server's throttle (Plaid's own rate
+ *  limit still applies, and comes back as a skip rather than an error). */
+export const forceRefresh = (force = false): Promise<{
+  refreshed: Array<{ item_id: string; institution: string | null }>;
+  skipped: Array<{ item_id: string; institution: string | null; reason: string }>;
+  errors: SyncError[];
+}> =>
+  req('/refresh', { method: 'POST', body: JSON.stringify({ force }) })
+    .then((r) => ({ refreshed: r.refreshed ?? [], skipped: r.skipped ?? [], errors: r.errors ?? [] }));
+
 /** Brokerage activity — a separate Plaid product, so a separate call. Returns
  *  the same delta shape, with a rolling window instead of a cursor. */
 export const fetchInvestmentTxns = (): Promise<{ added: RawTxn[]; modified: RawTxn[]; removed: string[]; errors: SyncError[] }> =>

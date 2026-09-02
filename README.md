@@ -131,7 +131,7 @@ Good habits: enable **secret scanning + push protection** on the GitHub repo (fr
 
 1. In the Plaid dashboard, request **Production** access (Trial is auto-approved for most).
 2. Set `PLAID_ENV=production` and use your **production secret**. Now real bank logins work. (The broadened `.gitignore` already covers `.env.production`-style variants — still, never `git add` an env file.)
-3. **Hosting:** local Mac + Cloudflare Tunnel (`HOST=127.0.0.1`) stays free; Koyeb's free nano instance is the no-card always-on option. Behind any public URL, TLS must terminate at the edge — never port-forward raw HTTP.
+3. **Hosting:** keep it on hardware you already run and put Tailscale in front of it — the phone reaches it over the tailnet, and [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) publishes a single path over public HTTPS when something external (a Plaid webhook) has to reach in. A Cloudflare Tunnel (`HOST=127.0.0.1`) does the same job. Koyeb's free instance still exists but now generally asks for a card to verify you're human, so it is **not** the no-card option this file used to claim. Behind any public URL, TLS must terminate at the edge — never port-forward raw HTTP.
 4. **Harden further:** replace the single `API_KEY` with real per-user auth before anyone else uses it; consider Cloudflare Access (free) in front of the tunnel for MFA.
 5. Handle **re-linking:** when a bank connection expires you'll get `ITEM_LOGIN_REQUIRED`; create a link token in *update mode* and have the user reconnect.
 6. Publishing to the Play Store as a finance app that accesses bank data brings extra review — budget time for it.

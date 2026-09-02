@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import { timingSafeEqual } from 'node:crypto';
 import { plaid } from './plaidClient.js';
-import { saveItem, getItems, setCursor, removeItem, initStore } from './store.js';
+import { saveItem, getItems, setCursor, setItemMeta, markDirty, removeItem, initStore } from './store.js';
 
 // --- Fail-fast env validation -----------------------------------------------
 // This server guards real bank data. Refuse to boot half-configured — an unset
@@ -37,6 +37,47 @@ if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 
 // to CORS), so browser origins get no permission to call this API at all.
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// --- Plaid webhook receiver --------------------------------------------------
+// Registered BEFORE the auth guard, because Plaid cannot send our x-api-key.
+// It is therefore the only route reachable without the key, so it is kept as
+// small as it can be: it records a timestamp and returns 200. It reads nothing
+// out of the store, returns nothing about it, and triggers no Plaid calls — a
+// caller who guesses the URL gets a flag set, not data and not spend.
+//
+// Auth is an unguessable secret in the path, compared in constant time. Without
+// PLAID_WEBHOOK_SECRET the route is never registered at all, so a half-configured
+// deploy has no open endpoint rather than an unauthenticated one.
+
+// Webhook types that mean "there is new data behind this item". HOLDINGS and
+// INVESTMENTS_TRANSACTIONS are the ones a brokerage fires; ITEM carries errors
+// and expiry, which also want a re-check.
+const RESYNC_WEBHOOKS = new Set(['TRANSACTIONS', 'INVESTMENTS_TRANSACTIONS', 'HOLDINGS', 'ITEM']);
+const WEBHOOK_SECRET = process.env.PLAID_WEBHOOK_SECRET;
+// PLAID_WEBHOOK_URL is the public ORIGIN of this server; the secret path is
+// appended here so the secret lives in exactly one env var and can be rotated
+// without touching anything else.
+const WEBHOOK_URL = process.env.PLAID_WEBHOOK_URL && WEBHOOK_SECRET
+  ? `${process.env.PLAID_WEBHOOK_URL.replace(/\/+$/, '')}/plaid/webhook/${WEBHOOK_SECRET}`
+  : null;
+if (WEBHOOK_SECRET && WEBHOOK_SECRET.length >= 32) {
+  app.post('/plaid/webhook/:secret', express.json({ limit: '100kb' }), async (req, res) => {
+    const given = Buffer.from(req.params.secret ?? '');
+    const expected = Buffer.from(WEBHOOK_SECRET);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      return res.sendStatus(404); // 404, not 401 — don't confirm the path shape
+    }
+    // Always 200, whatever the payload said. Plaid retries on non-2xx, and an
+    // unknown item_id is not a failure worth being retried at.
+    res.sendStatus(200);
+    const { webhook_type: type, item_id: itemId } = req.body ?? {};
+    if (!itemId || !RESYNC_WEBHOOKS.has(type)) return;
+    if (await markDirty(itemId)) console.log(`webhook: ${type} for item ${itemId} — marked dirty`);
+  });
+  console.log('Plaid webhook receiver mounted at /plaid/webhook/<secret>');
+} else if (process.env.PLAID_WEBHOOK_URL) {
+  console.warn('PLAID_WEBHOOK_URL is set but PLAID_WEBHOOK_SECRET is missing or under 32 chars — webhooks are NOT being received.');
+}
 
 // --- Auth guard with brute-force lockout -------------------------------------
 // Every request (except /health) must present the shared API key. Repeated
@@ -94,6 +135,10 @@ app.post('/link/token', async (req, res) => {
       // Required when Link runs on Android. Must match app/app.json android.package
       // AND the Plaid dashboard "Allowed Android package names". Omitted if unset.
       android_package_name: process.env.ANDROID_PACKAGE_NAME || undefined,
+      // Where Plaid tells us new data has landed. Without it the app can only
+      // find out by polling, and polling a cache it cannot invalidate is why a
+      // brokerage buy could sit unseen for a day.
+      webhook: WEBHOOK_URL || undefined,
     });
     res.json({ link_token: resp.data.link_token });
   } catch (e) {
@@ -404,6 +449,74 @@ app.get('/investments/transactions', async (_req, res) => {
     }
   }
   res.json({ added, modified: [], removed: [], errors });
+});
+
+// 6) Force a live pull from the institutions.
+//
+// Everything else in this server reads Plaid's CACHE. accountsGet, /transactions/sync
+// and the investments window all return whatever Plaid last pulled on its own
+// background schedule, which is why hitting Sync could not produce newer numbers
+// than app launch did — both were reading the same stale copy, and neither had
+// any way to invalidate it.
+//
+// Two of these three calls are asynchronous on Plaid's side: transactionsRefresh
+// and investmentsRefresh return immediately and fire a webhook when the new data
+// has actually landed, so the fresh rows arrive on a LATER sync, not this one.
+// accountsBalanceGet is synchronous, so balances are current the moment it
+// returns — which is what makes the balance on screen right after launch real.
+//
+// Metered, so it is throttled per item and skipped entirely when a webhook has
+// already told us there is new data waiting.
+const FORCE_REFRESH_THROTTLE_MS = 6 * 60 * 60 * 1000;
+
+app.post('/refresh', async (req, res) => {
+  const now = Date.now();
+  const force = req.body?.force === true; // the user pulling to refresh, deliberately
+  const refreshed = [], skipped = [], errors = [];
+
+  for (const item of getItems()) {
+    const id = item.item_id;
+    // A webhook already told us this item has new data, free. Spending a metered
+    // call to ask again buys nothing — clear the flag and let the sync read it.
+    if (item.dirtyAt) {
+      await setItemMeta(id, { dirtyAt: null });
+      skipped.push({ item_id: id, institution: item.institution ?? null, reason: 'webhook' });
+      continue;
+    }
+    const age = item.forcedAt ? now - item.forcedAt : Infinity;
+    if (!force && age < FORCE_REFRESH_THROTTLE_MS) {
+      skipped.push({ item_id: id, institution: item.institution ?? null, reason: 'throttled' });
+      continue;
+    }
+
+    try {
+      // Items linked before webhooks existed have no webhook registered, and
+      // re-linking to get one would throw away their cursor. Update in place.
+      if (WEBHOOK_URL && item.webhookUrl !== WEBHOOK_URL) {
+        await plaid.itemWebhookUpdate({ access_token: item.access_token, webhook: WEBHOOK_URL });
+        await setItemMeta(id, { webhookUrl: WEBHOOK_URL });
+      }
+      const accts = (await plaid.accountsBalanceGet({ access_token: item.access_token })).data.accounts;
+      await plaid.transactionsRefresh({ access_token: item.access_token });
+      // Only ask a brokerage for a brokerage refresh; anything else is a
+      // guaranteed PRODUCTS_NOT_SUPPORTED.
+      if (accts.some((a) => a.type === 'investment' || a.type === 'brokerage')) {
+        await plaid.investmentsRefresh({ access_token: item.access_token });
+      }
+      await setItemMeta(id, { forcedAt: now });
+      refreshed.push({ item_id: id, institution: item.institution ?? null });
+    } catch (e) {
+      const code = e?.response?.data?.error_code;
+      // Already refreshing, or refreshed so recently Plaid won't do it again.
+      // Both mean "the data is as current as it can be", not a failure.
+      if (code === 'PRODUCT_NOT_READY' || code === 'RATE_LIMIT' || code === 'TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION') {
+        skipped.push({ item_id: id, institution: item.institution ?? null, reason: code });
+        continue;
+      }
+      errors.push(itemError(item, e));
+    }
+  }
+  res.json({ refreshed, skipped, errors });
 });
 
 // Plaid error codes that only the user can clear, by re-running Link for that

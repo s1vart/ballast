@@ -108,6 +108,26 @@ export async function setCursor(itemId, cursor) {
   }
 }
 
+/** Merge non-secret bookkeeping onto an item: when we last forced a refresh,
+ *  when Plaid last told us it had new data, whether its webhook is registered.
+ *  Deliberately separate from saveItem so a metadata write can never be the
+ *  thing that re-encrypts (or drops) an access_token. */
+export async function setItemMeta(itemId, patch) {
+  if (!db.items[itemId]) return;
+  Object.assign(db.items[itemId], patch); // none of these fields are sensitive
+  await persist();
+}
+
+/** Plaid says this item has new data. Recorded rather than acted on: the point
+ *  is to let the next sync skip its throttle, not to fan out work from inside
+ *  an unauthenticated request handler. */
+export async function markDirty(itemId) {
+  if (!db.items[itemId]) return false;
+  db.items[itemId].dirtyAt = Date.now();
+  await persist();
+  return true;
+}
+
 export async function removeItem(itemId) {
   if (db.items[itemId]) {
     delete db.items[itemId];
