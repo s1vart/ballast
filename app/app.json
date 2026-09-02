@@ -46,7 +46,7 @@
       "requestHeaders": {
         "expo-channel-name": "production"
       },
-      "enabled": false
+      "enabled": true
     }
   }
 }
