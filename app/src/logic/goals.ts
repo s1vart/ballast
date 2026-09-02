@@ -48,7 +48,7 @@ export function goalCurrent(
     for (const t of deposits) {
       if (t.accountId !== accountId || t.amount >= 0) continue;
       if (!t.date.startsWith(year)) continue;
-      if (NOISE_RE.test(`${t.name ?? ''} ${t.merchant ?? ''}`)) continue;
+      if (!isContribution(t, true)) continue; // totalling what went in: rewards count
       sum += Math.abs(t.amount);
     }
     return Math.round(sum * 100) / 100;
@@ -86,15 +86,58 @@ export interface DepositTxn {
   date: string;   // YYYY-MM-DD
   name?: string | null;
   merchant?: string | null;
+  pfcDetailed?: string | null; // investments: "<TYPE>_<SUBTYPE>", e.g. CASH_DEPOSIT
 }
 
-// Inflows that are the account working, not the user contributing. Savings
-// accounts drip interest and brokerages drip dividends every single month —
-// counting those made a goal's "monthly contribution" read as $2.10 of interest
-// instead of the user's actual $400 transfer. "shares" catches trade activity:
-// sale proceeds land as an inflow, but selling a position isn't contributing —
-// the money was already in the account, as stock.
-const NOISE_RE = /interest|dividend|cash ?back|reward|\bshares?\b/i;
+// The question is never what a row is CALLED, it is where the money came from.
+// Money the account generated on its own is not a contribution; money that
+// arrived from outside it is — whatever it is named.
+//
+// Plaid answers that directly on investment rows via "<TYPE>_<SUBTYPE>", so that
+// is consulted first and outranks the name. Getting this from the name alone was
+// wrong in a way that quietly cost real money: a Robinhood card sweeps its cash
+// back straight into the Roth, those rows are named like rewards, and the name
+// filter below threw every one of them away. They are contributions — they count
+// against the annual limit exactly like a $1,500 transfer does — so a Roth
+// reporting $1,549 of a real $3,149.13 looked like room to spare that wasn't
+// there. Over-contributing to an IRA is a 6% penalty per year it stays in.
+const YIELD_CODE_RE = /DIVIDEND|INTEREST|CAPITAL_GAIN|REINVEST|\bSELL\b/;
+const FUNDING_CODE_RE = /CONTRIBUTION|DEPOSIT|TRANSFER/;
+
+// Fallbacks for rows with no structured type — manual entries, and anything that
+// arrived through transactions/sync rather than the investments product. Split in
+// two because the two halves are not equally true. Interest, dividends and sale
+// proceeds are the account working, always. Cash back is not: it only looks like
+// noise when it lands in a CHECKING account, where it is incidental. Swept into a
+// Roth it is a deliberate deposit against a capped annual number, so measuring
+// contributions must count it — which is why that half is opt-in per caller
+// rather than baked into one regex that cannot tell the two cases apart.
+// "Contribution" is a regulated word on a retirement account, not a marketing
+// one — nothing that isn't a contribution gets labelled with it. So when it
+// appears it settles the question outright, ahead of every other term. Robinhood
+// labels the card's points sweep "...Rewards Contribution", and matching `reward`
+// first threw away a row that had already told us exactly what it was.
+const FUNDING_NAME_RE = /\bcontributions?\b/i;
+const YIELD_NAME_RE = /interest|dividend|\bshares?\b/i;
+const REWARD_NAME_RE = /cash ?back|reward/i;
+
+/** Did this inflow come from OUTSIDE the account?
+ *
+ *  Plaid's structured type decides whenever it is present. The name is a last
+ *  resort, and `rewardsAreFunding` says which way to read a reward there: true
+ *  when we are totalling contributions (a swept reward is one), false when we
+ *  are estimating a recurring monthly rate (a sporadic reward is not). */
+export function isContribution(t: DepositTxn, rewardsAreFunding = false): boolean {
+  const code = (t.pfcDetailed ?? '').toUpperCase();
+  if (code) {
+    if (YIELD_CODE_RE.test(code)) return false;  // the account working
+    if (FUNDING_CODE_RE.test(code)) return true; // money arriving, whatever it's called
+  }
+  const text = `${t.name ?? ''} ${t.merchant ?? ''}`;
+  if (FUNDING_NAME_RE.test(text)) return true; // it said so; believe it
+  if (YIELD_NAME_RE.test(text)) return false;
+  return rewardsAreFunding || !REWARD_NAME_RE.test(text);
+}
 
 const median = (xs: number[]): number => {
   const s = [...xs].sort((a, b) => a - b);
@@ -123,7 +166,7 @@ export function monthlyDepositsInto(accountId: string, txns: DepositTxn[], today
   const byMonth = new Map<string, number>();
   for (const t of txns) {
     if (t.accountId !== accountId || t.amount >= 0) continue; // inflows only
-    if (NOISE_RE.test(`${t.name ?? ''} ${t.merchant ?? ''}`)) continue;
+    if (!isContribution(t)) continue;
     const m = t.date.slice(0, 7);
     byMonth.set(m, (byMonth.get(m) ?? 0) + Math.abs(t.amount));
   }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { monthlyDepositsInto, goalMonthly, goalCurrent, requiredMonthly, monthsUntil, resolveGoalAccountId } from './goals.ts';
+import { monthlyDepositsInto, goalMonthly, goalCurrent, requiredMonthly, monthsUntil, resolveGoalAccountId, isContribution } from './goals.ts';
 import type { DepositTxn } from './goals.ts';
 import type { Goal } from '../db.ts';
 import { isRetirement } from '../types.ts';
@@ -176,4 +176,62 @@ test('the trackMode backfill finds an IRA goal that was never explicitly linked'
   assert.equal(pick('Roth IRA'), 'rothId', 'unlinked, resolved by name, and a retirement account');
   assert.equal(pick('Robinhood Individual'), null, 'a taxable brokerage keeps measuring balance');
   assert.equal(pick('Checking'), null, 'so does cash');
+});
+
+test('card cash back swept into a Roth is a contribution, not noise', () => {
+  // The Robinhood card deposits its cash back straight into the Roth. Those rows
+  // are named like rewards, and the name filter threw all of them away — so a
+  // real $3,149.13 of contributions reported as $1,549, understating how much of
+  // the annual limit was already used.
+  const g = goal({ name: 'Roth', accountId: 'roth', trackMode: 'contributions', target: 7500 });
+  const accounts = [{ id: 'roth', name: 'Roth', balance: 99999 }] as never[];
+  const txns: DepositTxn[] = [
+    { accountId: 'roth', amount: -1500, date: '2026-09-01', name: 'ACH Deposit', pfcDetailed: 'CASH_DEPOSIT' },
+    { accountId: 'roth', amount: -1600.13, date: '2026-04-12', name: 'Robinhood Gold Card Cash Back', pfcDetailed: 'CASH_DEPOSIT' },
+    { accountId: 'roth', amount: -49, date: '2026-03-02', name: 'Brokerage Deposit', pfcDetailed: 'CASH_DEPOSIT' },
+    // Still excluded — these the account generated itself.
+    { accountId: 'roth', amount: -12.4, date: '2026-05-20', name: 'Cash dividend of $12.40 from VOO', pfcDetailed: 'CASH_DIVIDEND' },
+    { accountId: 'roth', amount: -0.02, date: '2026-05-31', name: 'Interest payment', pfcDetailed: 'CASH_INTEREST' },
+    { accountId: 'roth', amount: -328.32, date: '2026-05-29', name: 'sell 266 shares of X - SOLD', pfcDetailed: 'SELL_SELL' },
+  ];
+  assert.equal(goalCurrent(g, accounts, txns, new Date(2026, 8, 2)), 3149.13);
+});
+
+test('the structured type outranks the name in both directions', () => {
+  // A row named like a reward that Plaid calls a deposit is money arriving.
+  assert.equal(isContribution({ accountId: 'a', amount: -10, date: '2026-01-01',
+    name: 'Cash Back Reward', pfcDetailed: 'CASH_DEPOSIT' }), true);
+  // A row named like a deposit that Plaid calls a dividend is the account working.
+  assert.equal(isContribution({ accountId: 'a', amount: -10, date: '2026-01-01',
+    name: 'Deposit', pfcDetailed: 'CASH_DIVIDEND' }), false);
+  // No structured type: fall back to the name, as before.
+  assert.equal(isContribution({ accountId: 'a', amount: -10, date: '2026-01-01',
+    name: 'Cash dividend from VOO' }), false);
+  assert.equal(isContribution({ accountId: 'a', amount: -10, date: '2026-01-01',
+    name: 'ACH Deposit' }), true);
+});
+
+test('a swept reward counts even when Plaid gives us no structured type', () => {
+  // The version before this one only recovered these rows if pfcDetailed happened
+  // to say DEPOSIT. If the row arrives without a type, the name is all there is —
+  // and dropping it there loses the same money for the same wrong reason.
+  const bare = { accountId: 'roth', amount: -1600.13, date: '2026-04-12',
+    name: 'Robinhood Gold Card Cash Back' };
+  assert.equal(isContribution(bare, true), true, 'totalling contributions: it went in');
+  assert.equal(isContribution(bare, false), false, 'estimating a monthly rate: not recurring');
+  // Real yield is excluded by name in both readings.
+  const div = { accountId: 'roth', amount: -12.4, date: '2026-05-20', name: 'Cash dividend from VOO' };
+  assert.equal(isContribution(div, true), false);
+  assert.equal(isContribution(div, false), false);
+});
+
+test('a row that says "contribution" is one, whatever else the label says', () => {
+  // Robinhood labels the card's points sweep with both words. Matching `reward`
+  // first discarded a row that had already named itself.
+  const swept = { accountId: 'roth', amount: -1600.13, date: '2026-04-12',
+    name: 'Robinhood Gold Card Rewards Contribution' };
+  assert.equal(isContribution(swept, true), true);
+  assert.equal(isContribution(swept, false), true, 'the explicit word wins in both readings');
+  assert.equal(isContribution({ accountId: 'roth', amount: -900, date: '2026-02-01',
+    name: 'Contribution' }, false), true);
 });
