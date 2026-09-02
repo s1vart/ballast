@@ -199,7 +199,16 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         step = 'applyInvestments';
         await db.applyTxnSync(inv);
         investErrors = inv.errors;
-      } catch (e) { console.log('[ballast sync] investments skipped:', String(e).slice(0, 140)); }
+      } catch (e) {
+        // Best-effort still means visible. Logging to the console and moving on
+        // is indistinguishable from having no brokerage activity at all, which
+        // is how a Roth showed a live balance with nothing behind it and no
+        // indication anything had failed.
+        investErrors = [{
+          item_id: 'investments', institution: 'Brokerage', code: 'INVESTMENTS_UNAVAILABLE',
+          message: String(e).slice(0, 140), needsRelink: false,
+        }];
+      }
       step = 'refresh';
       await refresh();
       setLastSyncedAt(Date.now());

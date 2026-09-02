@@ -387,15 +387,18 @@ app.get('/investments/transactions', async (_req, res) => {
       // All expected, none actionable:
       //   NO_INVESTMENT_ACCOUNTS / PRODUCTS_NOT_SUPPORTED / INVALID_PRODUCT
       //     — a card or checking-only bank, which will never have brokerage data.
-      //   ADDITIONAL_CONSENT_REQUIRED
-      //     — item linked before `investments` was requested. It starts working
-      //       on the next re-link; nagging about it in the meantime is noise,
-      //       and it fires for every non-brokerage bank regardless.
       //   PRODUCT_NOT_READY — still initializing right after a link.
+      //
+      // ADDITIONAL_CONSENT_REQUIRED is NOT in that list any more. It was, on the
+      // grounds that it fires for every non-brokerage bank — but the accountsGet
+      // check above now skips those before we ever ask, so reaching here means
+      // the item really does hold a brokerage account and really is missing
+      // consent for `investments`. That is the one failure here only the user
+      // can clear, by re-linking, and swallowing it is why a Roth could sit for
+      // months with a correct balance and not one transaction behind it.
       if (
         code === 'NO_INVESTMENT_ACCOUNTS' || code === 'PRODUCTS_NOT_SUPPORTED' ||
-        code === 'INVALID_PRODUCT' || code === 'ADDITIONAL_CONSENT_REQUIRED' ||
-        code === 'PRODUCT_NOT_READY'
+        code === 'INVALID_PRODUCT' || code === 'PRODUCT_NOT_READY'
       ) continue;
       errors.push(itemError(item, e));
     }
@@ -416,6 +419,9 @@ const NEEDS_RELINK = new Set([
   'NO_ACCOUNTS',
   'ITEM_NOT_SUPPORTED',
   'INSTITUTION_NO_LONGER_SUPPORTED',
+  // Consent for a product the item was linked before we asked for — re-running
+  // Link is the only thing that grants it.
+  'ADDITIONAL_CONSENT_REQUIRED',
 ]);
 
 /** Shape one item's failure for the app. Never includes the access_token. */
