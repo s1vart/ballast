@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { projectEndOfMonth, monthTrajectory, billsForMonth, projectableBills } from './finance.ts';
+import { projectEndOfMonth, monthTrajectory, billsForMonth, projectableBills, budgetStanding } from './finance.ts';
 import type { ProjectionInput, Recurring } from './finance.ts';
 import type { IncomeEvent } from './payday.ts';
 
@@ -102,4 +102,45 @@ test('a yearly bill is still confined to its own month', () => {
   const all = [rent, netflix, insurance];
   assert.deepEqual(projectableBills(all, 6).map((b) => b.id), ['1', '3'], 'June: rent + insurance');
   assert.deepEqual(projectableBills(all, 7).map((b) => b.id), ['1'], 'July: rent alone');
+});
+
+// ---------- where the variable budget stands ----------
+
+const envelopes = [
+  { id: 'g', name: 'Groceries', monthlyLimit: 600 },
+  { id: 'd', name: 'Dining', monthlyLimit: 250 },
+  { id: 'gas', name: 'Gas', monthlyLimit: 400 },
+];
+const spend = { g: 900, d: 350, gas: 134 };
+
+test('over budget is netted across the pool, not summed per envelope', () => {
+  const st = budgetStanding(envelopes, spend);
+  assert.equal(st.budget, 1250);
+  assert.equal(st.spent, 1384);
+  assert.equal(st.grossOver, 400, 'Groceries 300 + Dining 100, ignoring room elsewhere');
+  assert.equal(st.unusedRoom, 266, 'Gas still has 266 unspent');
+  // The number both screens print. Summing the overages instead reported 400
+  // on the ledger while the Budgets tab said 134 — same words, two answers.
+  assert.equal(st.netOver, 134);
+  assert.equal(st.netOver, st.spent - st.budget, 'identical to the Budgets tab formula');
+  assert.equal(st.grossOver - st.unusedRoom, st.netOver, 'the two views reconcile');
+});
+
+test('the ledger books max(budget, spent) once the overage is added', () => {
+  const st = budgetStanding(envelopes, spend);
+  assert.equal(st.budget + st.netOver, Math.max(st.budget, st.spent));
+});
+
+test('coming in under budget never credits the projection back', () => {
+  // Dining is over by 100, but the pool as a whole is well under.
+  const st = budgetStanding(envelopes, { g: 100, d: 350, gas: 50 });
+  assert.ok(st.grossOver > 0, 'an envelope IS over');
+  assert.equal(st.netOver, 0, 'yet nothing is booked — underspend is not money back');
+});
+
+test('deleted envelopes cannot inflate the spend total', () => {
+  // A leftover bucket for an envelope the user removed used to be summed, and
+  // the headline stopped matching the grid rendered beneath it.
+  const st = budgetStanding(envelopes, { ...spend, deletedBucket: 5000 });
+  assert.equal(st.spent, 1384);
 });

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, View, Text, StyleSheet, Animated, Easing, Pressable } from 'react-native';
 import { colors, fonts, radius, money } from '../theme';
 import { Card, Money, SectionHead, HBar, Swatch } from '../components/ui';
-import { projectableBills } from '../logic/finance';
+import { projectableBills, budgetStanding } from '../logic/finance';
 import { BottomSheet, Field, PrimaryButton, Chip, DangerButton } from '../components/sheets';
 import { useFeedback } from '../components/Feedback';
 import { useData } from '../data/DataContext';
@@ -65,16 +65,15 @@ export function PaycheckScreen() {
   // "different take-home on different screens".
   const billRows = projectableBills(recurring, today.getMonth() + 1);
   const bills = billRows.reduce((s, b) => s + b.amount, 0);
-  const variableBudget = categories.reduce((s, c) => s + c.monthlyLimit, 0);
-  // Envelopes ratchet the projection DOWN only. Under-spending frees nothing —
-  // the rest of the period can still spend the limit — but every dollar past a
-  // limit is already gone, so the ledger has to carry it or the projected
-  // balance stays optimistic for the whole period.
-  const overspentRows = categories
-    .map((c) => ({ id: c.id, label: c.name, amount: (spentByCategory[c.id] ?? 0) - c.monthlyLimit }))
-    .filter((r) => r.amount > 0)
-    .sort((a, b) => b.amount - a.amount);
-  const overspend = overspentRows.reduce((s, r) => s + r.amount, 0);
+  // Overspend is netted against the WHOLE budget, which is the same figure the
+  // Budgets tab prints. Envelopes are soft categories here; the pool is the real
+  // constraint, so unused room in one cancels an overage in another and the
+  // ledger books max(Σlimit, Σspent) rather than Σ max(limit, spent).
+  //
+  // The two screens saying different numbers under the same words — "$134 over"
+  // against "$400 over" — was the whole reason this changed.
+  const { budget: variableBudget, over: overspentRows, unusedRoom, netOver: overspend } =
+    budgetStanding(categories, spentByCategory);
   const lastDay = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
   const monthShort = MONTHS_SHORT[today.getMonth()];
 
@@ -210,6 +209,22 @@ export function PaycheckScreen() {
                   <Money style={styles.asideCost}>{money(r.amount)}</Money>
                 </View>
               ))}
+              {/* Without these two lines the rows above sum to the GROSS overage
+                  and visibly disagree with the total on the row that opened
+                  them — the same two-numbers-one-name problem, moved inside the
+                  card. Spell the cancellation out instead. */}
+              {unusedRoom > 0 ? (
+                <>
+                  <View style={[styles.asideRow, styles.asideRule]}>
+                    <Text style={styles.asideName} numberOfLines={1}>Unused in other envelopes</Text>
+                    <Money style={styles.asideCredit}>−{money(unusedRoom)}</Money>
+                  </View>
+                  <View style={styles.asideRow}>
+                    <Text style={styles.asideNetName}>Net over budget</Text>
+                    <Money style={styles.asideNetAmt}>{money(overspend)}</Money>
+                  </View>
+                </>
+              ) : null}
             </ExpandRow>
           ) : null}
           {goalContributionRows.map((g) => (
@@ -707,6 +722,10 @@ const styles = StyleSheet.create({
   asideAmt: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.good, fontVariant: ['tabular-nums'] },
   asideCost: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.inkMid, fontVariant: ['tabular-nums'] },
   asideDay: { fontSize: 11, fontWeight: '500', color: colors.faint },
+  asideRule: { borderTopWidth: 1, borderTopColor: colors.lineSoft, marginTop: 4, paddingTop: 6 },
+  asideCredit: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.good, fontVariant: ['tabular-nums'] },
+  asideNetName: { fontSize: 12.5, fontWeight: '700', color: colors.inkMid },
+  asideNetAmt: { fontSize: 12.5, fontFamily: fonts.serif, color: colors.bad, fontVariant: ['tabular-nums'] },
   disclaimer: { fontSize: 11, color: colors.faint, fontWeight: '500', marginTop: 14, marginHorizontal: 2 },
 
   // sheet

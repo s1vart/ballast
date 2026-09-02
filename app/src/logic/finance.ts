@@ -60,6 +60,59 @@ export function projectableBills(bills: Recurring[], month1: number): Recurring[
   return billsForMonth(bills, month1).filter((b) => b.kind !== 'subscription');
 }
 
+export interface BudgetEnvelope {
+  id: string;
+  name: string;
+  monthlyLimit: number;
+}
+
+export interface BudgetStanding {
+  budget: number;      // Σ limits — what was planned
+  spent: number;       // Σ spend inside the period
+  over: Array<{ id: string; label: string; amount: number }>; // past their limit, biggest first
+  grossOver: number;   // Σ of those overages, ignoring any room left elsewhere
+  unusedRoom: number;  // Σ room still unspent in envelopes under their limit
+  netOver: number;     // max(0, spent − budget) — the pooled figure the ledger books
+}
+
+/**
+ * Where the variable budget stands — ONE calculation, so the Budgets tab and the
+ * paycheck ledger can never print different "over budget" numbers again.
+ *
+ * netOver treats the envelopes as a pool: unused room in one cancels an overage
+ * in another. It is deliberately NOT `grossOver` (Σ max(0, spent − limit)),
+ * which is larger whenever anything is underspent — that difference is exactly
+ * what had one screen saying $134 over and the other $400.
+ *
+ * Only envelopes that still EXIST are summed. Totalling the spend record's keys
+ * instead would fold in buckets for deleted envelopes, and the headline stopped
+ * matching the grid rendered under it.
+ */
+export function budgetStanding(
+  envelopes: BudgetEnvelope[],
+  spentById: Record<string, number>
+): BudgetStanding {
+  let budget = 0;
+  let spent = 0;
+  let grossOver = 0;
+  let unusedRoom = 0;
+  const over: BudgetStanding['over'] = [];
+  for (const e of envelopes) {
+    const s = spentById[e.id] ?? 0;
+    budget += e.monthlyLimit;
+    spent += s;
+    const diff = s - e.monthlyLimit;
+    if (diff > 0) {
+      grossOver += diff;
+      over.push({ id: e.id, label: e.name, amount: diff });
+    } else {
+      unusedRoom += -diff;
+    }
+  }
+  over.sort((a, b) => b.amount - a.amount);
+  return { budget, spent, over, grossOver, unusedRoom, netOver: Math.max(0, spent - budget) };
+}
+
 export interface ProjectionInput {
   startingBalance: number;   // checking balance today
   netMonthly: number;        // take-home
