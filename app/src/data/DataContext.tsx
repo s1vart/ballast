@@ -263,7 +263,24 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         // already reported. A failure here is not fatal — the sync below still
         // returns the cached data, which is what we had before.
         if (!forced) {
-          try { await forceRefresh(); forced = true; } catch { /* server not reachable yet */ }
+          try {
+            await forceRefresh();
+            forced = true;
+          } catch (e) {
+            // A server that predates /refresh answers 404, which is NOT the same
+            // as being unreachable — it means every number below is Plaid's cache
+            // and the deploy is behind the app. Swallowing that reproduces exactly
+            // the invisible failure this whole change set exists to remove.
+            const stale = /\b404\b/.test(String(e));
+            if (stale) {
+              forced = true; // retrying a 404 five more times helps nobody
+              setSyncErrors((prev) => [...prev.filter((x) => x.item_id !== 'server'), {
+                item_id: 'server', institution: 'Ballast server', code: 'SERVER_OUTDATED',
+                message: 'Server has no /refresh — redeploy it. Showing cached data.',
+                needsRelink: false,
+              }]);
+            }
+          }
         }
         if (await syncAll()) return; // first successful sync wins
       }
