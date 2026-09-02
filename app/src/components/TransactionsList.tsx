@@ -88,10 +88,10 @@ export function TransactionsList() {
             // from the user — by hand, or via the rule that hand-filing wrote for
             // the payee — because recategorize() nulls envelopeId on everything
             // it classifies as a transfer or a fixed bill. So it outranks the
-            // bank's own label. Klarna arrives tagged TRANSFER_OUT; moving it to
-            // Shopping set envelopeId, but `auto` below still read the raw pfc,
-            // so the row stayed greyed out and captioned "Transfer" with no way
-            // for the user to clear it.
+            // bank's own label. Klarna arrives as LOAN_PAYMENTS, which TRANSFER_PFC
+            // counts as a transfer; moving it to Shopping set envelopeId, but
+            // `auto` below still read the raw pfc, so the row stayed greyed out
+            // with no way for the user to clear it.
             const userFiled = t.envelopeId !== null && t.excluded !== 1;
             // Transfer is checked before bill: both are non-spend, but money
             // moved between your own accounts is not a bill and reads as wrong

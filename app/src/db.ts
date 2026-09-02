@@ -1114,9 +1114,26 @@ export async function recategorize() {
       // No counterpart, so the pin stands — and a pin IS the user saying this is
       // not an internal move. The flag has to come back off with it. Skipping
       // these rows entirely left isTransfer=1 set forever on anything Plaid had
-      // mis-tagged: a Klarna payment filed into Shopping by hand still rendered
-      // greyed out and labelled "Transfer", and stayed invisible to charge
-      // detection, with no way for the user to clear it.
+      // mis-tagged: a Klarna payment (LOAN_PAYMENTS, which TRANSFER_PFC counts
+      // as a transfer) filed into Shopping by hand still rendered greyed out,
+      // and stayed invisible to charge detection, with no way to clear it.
+      //
+      // Clearing the flag is not enough on its own, though. A row whose
+      // envelopeId was nulled BEFORE that fix — or by any earlier pass — never
+      // gets it back, because pinned rows skip the rule loop above, and the
+      // list greys anything non-spend that has no envelope. So a pin with
+      // nothing left on it is healed from the payee rule, which is the user's
+      // own recorded choice rather than a heuristic.
+      //
+      // Deliberately only when there is nothing to lose (no envelope, not
+      // excluded): re-applying the rule to a pin that still HAS an envelope
+      // would silently move a row the user set by hand, whenever a later
+      // categorization of the same payee rewrote the rule.
+      const pinnedRule = ruleFor(payeeOf(r), rules);
+      if (r.envelopeId === null && r.excluded === 0 && pinnedRule?.envelopeId != null) {
+        await apply(txn, r.id, pinnedRule.envelopeId, pinnedRule.excluded);
+        continue;
+      }
       if (r.isTransfer !== 0) await txn.runAsync('UPDATE transactions SET isTransfer=0 WHERE id=?;', [r.id]);
     }
   }), 'recategorize');
@@ -1127,6 +1144,7 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
   await ensureStandardEnvelopes();
   const envelopes = await getCategories();
   const carriedBudgetMonth = new Map<string, string>();
+  const carriedPinned = new Set<string>();
   await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
     // Adds/modifies first, removals last. The server flattens every has_more
     // page into one pair of arrays, so a transaction that was added and then
@@ -1134,14 +1152,20 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
     // let the insert resurrect it permanently.
     for (const t of [...data.added, ...data.modified]) {
       if (t.pending_transaction_id) {
-        // The posted row replaces the pending one under a NEW id. Carry the
-        // user's explicit budget-month move across, or their reassignment is
-        // silently reverted the moment the charge posts. envelopeId/excluded
-        // are rebuilt from txn_rules, but budgetMonth has no rule mechanism.
-        const prev = await txn.getFirstAsync<{ budgetMonth: string | null }>(
-          'SELECT budgetMonth FROM transactions WHERE id=?;', [t.pending_transaction_id]
+        // The posted row replaces the pending one under a NEW id, so anything the
+        // user set on the pending row is lost unless it is carried across.
+        //
+        // `pinned` has to come too, not just budgetMonth. The old note here said
+        // envelopeId/excluded are rebuilt from txn_rules — true only while a rule
+        // matches the posted row's payee. When it doesn't, the row arrives
+        // unpinned with no envelope, the heuristics treat it as fresh, and a
+        // hand-filed Klarna payment goes back to grey the moment it posts. The
+        // pin is what tells the next pass a human already decided this one.
+        const prev = await txn.getFirstAsync<{ budgetMonth: string | null; pinned: number }>(
+          'SELECT budgetMonth, pinned FROM transactions WHERE id=?;', [t.pending_transaction_id]
         );
         if (prev?.budgetMonth) carriedBudgetMonth.set(t.id, prev.budgetMonth);
+        if (prev?.pinned) carriedPinned.add(t.id);
         await txn.runAsync('DELETE FROM transactions WHERE id=?;', [t.pending_transaction_id]);
       }
       const suggested = suggestEnvelope(t.pfc, t.pfc_detailed, envelopes);
@@ -1158,6 +1182,7 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
       );
       const carried = carriedBudgetMonth.get(t.id);
       if (carried) await txn.runAsync('UPDATE transactions SET budgetMonth=? WHERE id=?;', [carried, t.id]);
+      if (carriedPinned.has(t.id)) await txn.runAsync('UPDATE transactions SET pinned=1 WHERE id=?;', [t.id]);
     }
 
     // Removals last — see the note above.
