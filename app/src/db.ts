@@ -1144,7 +1144,7 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
   await ensureStandardEnvelopes();
   const envelopes = await getCategories();
   const carriedBudgetMonth = new Map<string, string>();
-  const carriedPinned = new Set<string>();
+  const carriedPin = new Map<string, { envelopeId: string | null; excluded: number }>();
   await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
     // Adds/modifies first, removals last. The server flattens every has_more
     // page into one pair of arrays, so a transaction that was added and then
@@ -1155,17 +1155,24 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
         // The posted row replaces the pending one under a NEW id, so anything the
         // user set on the pending row is lost unless it is carried across.
         //
-        // `pinned` has to come too, not just budgetMonth. The old note here said
-        // envelopeId/excluded are rebuilt from txn_rules — true only while a rule
-        // matches the posted row's payee. When it doesn't, the row arrives
-        // unpinned with no envelope, the heuristics treat it as fresh, and a
-        // hand-filed Klarna payment goes back to grey the moment it posts. The
-        // pin is what tells the next pass a human already decided this one.
-        const prev = await txn.getFirstAsync<{ budgetMonth: string | null; pinned: number }>(
-          'SELECT budgetMonth, pinned FROM transactions WHERE id=?;', [t.pending_transaction_id]
+        // The pin AND what the user filed it under both travel with it. The old
+        // note here said envelopeId/excluded get rebuilt from txn_rules — that is
+        // only true while a rule matches the posted row's payee, and a rule is a
+        // fan-out mechanism for the payee's OTHER transactions. Making it the sole
+        // custodian of THIS row's own state means a categorization survives only
+        // by side effect. A hand-filed Klarna payment had envelopeId='shopping'
+        // and pinned=1 and no 'klarna' rule at all, so the moment it posted it
+        // came back as an uncategorized LOAN_PAYMENTS row — greyed, labelled
+        // "Card Payment", with the user's decision gone and nothing to restore it
+        // from. Carry the decision itself, not a proxy for it.
+        const prev = await txn.getFirstAsync<{
+          budgetMonth: string | null; pinned: number; envelopeId: string | null; excluded: number;
+        }>(
+          'SELECT budgetMonth, pinned, envelopeId, excluded FROM transactions WHERE id=?;',
+          [t.pending_transaction_id]
         );
         if (prev?.budgetMonth) carriedBudgetMonth.set(t.id, prev.budgetMonth);
-        if (prev?.pinned) carriedPinned.add(t.id);
+        if (prev?.pinned) carriedPin.set(t.id, { envelopeId: prev.envelopeId, excluded: prev.excluded });
         await txn.runAsync('DELETE FROM transactions WHERE id=?;', [t.pending_transaction_id]);
       }
       const suggested = suggestEnvelope(t.pfc, t.pfc_detailed, envelopes);
@@ -1182,7 +1189,13 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
       );
       const carried = carriedBudgetMonth.get(t.id);
       if (carried) await txn.runAsync('UPDATE transactions SET budgetMonth=? WHERE id=?;', [carried, t.id]);
-      if (carriedPinned.has(t.id)) await txn.runAsync('UPDATE transactions SET pinned=1 WHERE id=?;', [t.id]);
+      // Restored after the insert, so it beats the suggested envelope the upsert
+      // just computed from the pfc — which for a BNPL payment is none at all.
+      const pin = carriedPin.get(t.id);
+      if (pin) {
+        await txn.runAsync('UPDATE transactions SET pinned=1, envelopeId=?, excluded=? WHERE id=?;',
+          [pin.envelopeId, pin.excluded, t.id]);
+      }
     }
 
     // Removals last — see the note above.
