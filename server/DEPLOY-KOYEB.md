@@ -99,3 +99,28 @@ Send a test webhook from the Plaid dashboard and confirm the server logs
 
 Funnel requires MagicDNS and HTTPS certificates enabled for the tailnet, and the
 `funnel` node attribute granted in the tailnet policy file.
+
+---
+
+## Keeping it up on the Pi
+
+`server/ballast.service` is a systemd unit for the Pi that already hosts this.
+It restarts on crash, starts at boot, and waits for `tailscaled` so the phone
+never resolves the host and then gets a connection refused.
+
+```
+sudo cp server/ballast.service /etc/systemd/system/ballast.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ballast
+journalctl -u ballast -f
+```
+
+After a `git pull`, `sudo systemctl restart ballast` picks up the new code.
+
+**The phone reaches this by MagicDNS name, so DNS is part of the deployment.**
+If `ballast-pi.<tailnet>.ts.net` stops resolving — which is what happens when a
+device is pointed at a public DNS resolver that knows nothing about `.ts.net` —
+every sync fails before it sends a byte and the app silently shows its local
+copy. Set the ad-blocking resolver as Tailscale's **global nameserver** with
+**Override DNS servers** enabled, rather than in the OS network settings, so
+MagicDNS keeps answering for `.ts.net` and everything else is still filtered.

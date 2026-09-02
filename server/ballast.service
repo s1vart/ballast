@@ -1,0 +1,54 @@
+# Ballast API as an always-on systemd service on the Pi.
+#
+# Install (on ballast-pi, adjust User= and the paths if your checkout differs):
+#   sudo cp server/ballast.service /etc/systemd/system/ballast.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ballast
+#   systemctl status ballast
+#
+# Logs:    journalctl -u ballast -f
+# Restart after a git pull:  sudo systemctl restart ballast
+
+[Unit]
+Description=Ballast API (Plaid backend)
+Documentation=https://github.com/s1vart/ballast
+# The server itself only needs the network, but it is reached exclusively over
+# Tailscale, so starting after tailscaled avoids a window where the phone can
+# resolve the host and get a connection refused.
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=travis
+WorkingDirectory=/home/travis/ballast/server
+# Secrets stay in server/.env, root-owned and 0600. dotenv reads it too, but
+# declaring it here means systemd fails loudly if it is missing rather than the
+# process booting half-configured — which the env validation in index.js also
+# refuses to do.
+EnvironmentFile=/home/travis/ballast/server/.env
+ExecStart=/usr/bin/node src/index.js
+
+# Always come back. This is a personal finance app whose whole point is that the
+# phone can sync without anyone tending to it; a crash that stays down until it
+# is noticed by hand is the same failure as no server at all.
+Restart=always
+RestartSec=5
+# Don't give up after repeated fast restarts — a Pi rebooting mid-write or a
+# transient Upstash outage should keep retrying, not land in a failed state that
+# needs a manual reset.
+StartLimitIntervalSec=0
+
+# Modest hardening. The process needs outbound HTTPS to Plaid and read/write on
+# its own data.json; nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/travis/ballast/server
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
