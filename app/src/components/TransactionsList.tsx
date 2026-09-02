@@ -84,12 +84,21 @@ export function TransactionsList() {
       ) : (
         <View style={styles.list}>
           {transactions.map((t) => {
+            // An envelope on a row the bank called non-spend can only have come
+            // from the user — by hand, or via the rule that hand-filing wrote for
+            // the payee — because recategorize() nulls envelopeId on everything
+            // it classifies as a transfer or a fixed bill. So it outranks the
+            // bank's own label. Klarna arrives tagged TRANSFER_OUT; moving it to
+            // Shopping set envelopeId, but `auto` below still read the raw pfc,
+            // so the row stayed greyed out and captioned "Transfer" with no way
+            // for the user to clear it.
+            const userFiled = t.envelopeId !== null && t.excluded !== 1;
             // Transfer is checked before bill: both are non-spend, but money
             // moved between your own accounts is not a bill and reads as wrong
             // when labelled one.
-            const xfer = t.isTransfer === 1;
+            const xfer = !userFiled && t.isTransfer === 1;
             const bill = !xfer && t.excluded === 1;
-            const auto = isTransfer(t.pfc) || isFixed(t.pfc);
+            const auto = !userFiled && (isTransfer(t.pfc) || isFixed(t.pfc));
             const inflow = t.amount < 0;
             // Money INTO a credit card = paying off debt you already tracked, not
             // income — Plaid sometimes tags these INCOME/other, so key off the account.

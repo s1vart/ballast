@@ -1020,8 +1020,13 @@ export async function recategorize() {
   // on a SEPARATE connection (expo-sqlite sets useNewConnection:true), so a
   // write issued through the outer `db` while the transaction holds the lock
   // fails with "database is locked" and rolls the whole pass back.
+  //
+  // isTransfer is cleared here too. A rule is the user saying where this payee's
+  // money goes, which by definition is not an internal move — leaving the flag
+  // set left every other transaction from that payee greyed out and labelled
+  // "Transfer" in the list, and hid them from recurring-charge detection.
   const apply = async (h: SQLite.SQLiteDatabase, id: string, envelopeId: string | null, excluded: number) =>
-    h.runAsync('UPDATE transactions SET envelopeId=?, excluded=? WHERE id=?;', [envelopeId, excluded, id]);
+    h.runAsync('UPDATE transactions SET envelopeId=?, excluded=?, isTransfer=0 WHERE id=?;', [envelopeId, excluded, id]);
 
   const isTransferRow = (r: Row): boolean =>
     paired.has(r.id) || looksLikeTransfer(r, institutions) || isTransferPfc(r.pfc);
@@ -1038,7 +1043,7 @@ export async function recategorize() {
     for (const r of rows) {
       const rule = ruleFor(payeeOf(r), rules);
       if (rule) {
-        if (r.envelopeId !== rule.envelopeId || r.excluded !== rule.excluded) {
+        if (r.envelopeId !== rule.envelopeId || r.excluded !== rule.excluded || r.isTransfer !== 0) {
           await apply(txn, r.id, rule.envelopeId, rule.excluded);
         }
         continue;
@@ -1070,8 +1075,17 @@ export async function recategorize() {
     // them wiped real, hand-categorized spending out of its envelope on the very
     // next sync — and re-categorizing it just started the cycle again.
     for (const r of pinnedRows) {
-      if (!paired.has(r.id)) continue;
-      if (r.envelopeId !== null || r.excluded !== 0 || r.isTransfer !== 1) await markTransfer(txn, r.id);
+      if (paired.has(r.id)) {
+        if (r.envelopeId !== null || r.excluded !== 0 || r.isTransfer !== 1) await markTransfer(txn, r.id);
+        continue;
+      }
+      // No counterpart, so the pin stands — and a pin IS the user saying this is
+      // not an internal move. The flag has to come back off with it. Skipping
+      // these rows entirely left isTransfer=1 set forever on anything Plaid had
+      // mis-tagged: a Klarna payment filed into Shopping by hand still rendered
+      // greyed out and labelled "Transfer", and stayed invisible to charge
+      // detection, with no way for the user to clear it.
+      if (r.isTransfer !== 0) await txn.runAsync('UPDATE transactions SET isTransfer=0 WHERE id=?;', [r.id]);
     }
   }), 'recategorize');
 }
