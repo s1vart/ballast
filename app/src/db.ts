@@ -7,6 +7,7 @@ import { categoryPalette } from './theme';
 import { suggestEnvelope, isSpendPfc, isTransfer as isTransferPfc, STANDARD_ENVELOPES } from './logic/categorize';
 import { looksLikeTransfer, findSelfTransferPairs } from './logic/transfers';
 import { normName, sameMerchant } from './logic/merchants';
+import { resolveGoalAccountId } from './logic/goals';
 import type { BudgetPeriod } from './logic/budgetPeriod';
 
 // Local, on-device store. Manual and Plaid-synced accounts live in one table,
@@ -297,14 +298,27 @@ async function openAndInit(): Promise<SQLite.SQLiteDatabase> {
   // including those ones, and only a toggle most users never find moved it — so
   // a Roth goal reported its ~$3,700 balance where the answer was the ~$3,100
   // actually paid in. Backfill it from the linked account instead of asking.
-  for (const g of await db.getAllAsync<{ id: string }>(
-    `SELECT g.id FROM goals g JOIN accounts a ON a.id = g.accountId WHERE g.trackMode = 'balance';`
-  )) {
-    const a = await db.getFirstAsync<Account>(
-      'SELECT a.* FROM accounts a JOIN goals g ON g.accountId = a.id WHERE g.id=?;', [g.id]
-    );
-    if (a && isRetirement(a)) {
-      await db.runAsync("UPDATE goals SET trackMode='contributions' WHERE id=?;", [g.id]);
+  //
+  // Resolved through resolveGoalAccountId, NOT a join on accountId. A goal does
+  // not have to be explicitly linked — an unlinked "Roth IRA" resolves by name
+  // to "Robinhood Roth IRA", and that is how the seeded goal is created. Joining
+  // on accountId skipped exactly those, which is the case this was written for.
+  // Using the same resolver the read path uses also guarantees the migration and
+  // goalCurrent can never disagree about which account a goal tracks.
+  const balanceGoals = await db.getAllAsync<{ id: string; name: string; accountId: string | null }>(
+    "SELECT id, name, accountId FROM goals WHERE trackMode = 'balance';"
+  );
+  if (balanceGoals.length > 0) {
+    const accts = await db.getAllAsync<Account>('SELECT * FROM accounts;');
+    for (const g of balanceGoals) {
+      const id = resolveGoalAccountId(g, accts);
+      const a = id ? accts.find((x) => x.id === id) : null;
+      // Runs on every start rather than once. Accounts arrive from a sync, so on
+      // a fresh install this finds nothing on the first pass; being idempotent is
+      // what lets the next launch pick it up instead of missing it forever.
+      if (a && isRetirement(a)) {
+        await db.runAsync("UPDATE goals SET trackMode='contributions' WHERE id=?;", [g.id]);
+      }
     }
   }
   await addColumnIfMissing(db, 'recurring', 'sourceKey', 'TEXT'); // live-track a subscription from its own charges

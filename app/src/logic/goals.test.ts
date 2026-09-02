@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { monthlyDepositsInto, goalMonthly, goalCurrent, requiredMonthly, monthsUntil, resolveGoalAccountId } from './goals.ts';
 import type { DepositTxn } from './goals.ts';
 import type { Goal } from '../db.ts';
+import { isRetirement } from '../types.ts';
 
 const TODAY = new Date(2026, 6, 31); // 2026-07-31
 
@@ -155,4 +156,24 @@ test('contribution mode is bounded to the CALENDAR year, both ends', () => {
   ];
   assert.equal(goalCurrent(g, accounts, deposits, new Date(2026, 6, 31)), 2500,
     'Jan 1 counts, Dec 31 of last year does not, next year does not');
+});
+
+test('the trackMode backfill finds an IRA goal that was never explicitly linked', () => {
+  // The migration resolves a goal's account exactly the way goalCurrent does,
+  // then asks whether it is a retirement account. An earlier version joined on
+  // goals.accountId instead, which skipped every goal that had none — including
+  // the seeded "Roth IRA", i.e. precisely the goal it was written to fix.
+  const accounts = [
+    { id: 'chk', name: 'Checking', type: 'depository', subtype: 'checking' },
+    { id: 'rothId', name: 'Robinhood Roth IRA', type: 'investment', subtype: 'ira' },
+    { id: 'brk', name: 'Robinhood Individual', type: 'investment', subtype: 'brokerage' },
+  ] as never[];
+  const pick = (name: string) => {
+    const id = resolveGoalAccountId({ accountId: null, name }, accounts);
+    const a = accounts.find((x: { id: string }) => x.id === id) ?? null;
+    return a && isRetirement(a) ? id : null;
+  };
+  assert.equal(pick('Roth IRA'), 'rothId', 'unlinked, resolved by name, and a retirement account');
+  assert.equal(pick('Robinhood Individual'), null, 'a taxable brokerage keeps measuring balance');
+  assert.equal(pick('Checking'), null, 'so does cash');
 });
