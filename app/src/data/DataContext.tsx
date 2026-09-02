@@ -415,9 +415,16 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     // internal move. Having a matching counterpart in another of the user's own
     // accounts is the actual test, and it's what kept the $1,500 leg out.
     const selfMoved = findSelfTransferPairs(pairingTxns);
+    // Brokerage rows arrive through Plaid's investments product, which stamps
+    // the brokerage's own settlement date rather than the date payroll left.
+    // Demanding an exact match against a payday taken from transactions/sync
+    // therefore dropped the $1,500 Robinhood leg any period the two clocks
+    // disagreed, while both Capital One legs — same product — always matched.
+    const investmentIds = new Set(accounts.filter(isInvestment).map((a) => a.id));
     const { total: paycheckTotal, legs: paycheckLegs } = paycheckLegsOn([...new Set(payDates)], incomeTxns, {
       isTransfer: (t) => selfMoved.has((t as db.BankTxn).id),
       isLiability: (id) => !!id && liabilityIds.has(id),
+      settlesApart: (id) => !!id && investmentIds.has(id),
     });
     // Fall back to the profile's flat monthly figure only when there's NO
     // detected pattern at all (fresh install, no synced income). Keyed off the

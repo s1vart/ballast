@@ -182,6 +182,56 @@ test('a split paycheck is summed across every account it lands in', () => {
   assert.deepEqual(legs.map((l) => l.accountId), ['checking', 'brokerage', 'emergency'], 'largest first');
 });
 
+test('a brokerage leg that settles a day off the payday still counts', () => {
+  // Robinhood reports through Plaid's investments product, which stamps the
+  // brokerage's own settlement date — one day after payroll left here. Both
+  // Capital One legs share the paydays' clock and land exactly on it.
+  const txns = [
+    inc({ id: '1', date: '2026-09-01', amount: -2406.83, accountId: 'capone-checking', merchant: 'WEKIVA SOFTWARE' }),
+    inc({ id: '2', date: '2026-09-01', amount: -1000, accountId: 'capone-savings', merchant: 'WEKIVA SOFTWARE' }),
+    inc({ id: '3', date: '2026-09-02', amount: -1500, accountId: 'robinhood', merchant: 'ACH Deposit' }),
+  ];
+  const apart = (id: string | null) => id === 'robinhood';
+
+  const strict = paycheckLegsOn(['2026-09-01'], txns);
+  assert.equal(strict.total, 3406.83, 'exact-date matching sees only the two Capital One legs');
+
+  const { total, legs } = paycheckLegsOn(['2026-09-01'], txns, { settlesApart: apart });
+  assert.equal(total, 4906.83, 'the whole paycheck, brokerage leg included');
+  assert.deepEqual(legs.map((l) => l.accountId), ['capone-checking', 'robinhood', 'capone-savings']);
+});
+
+test('the settlement window is symmetric but only for off-clock accounts', () => {
+  const early = inc({ id: '1', date: '2026-08-30', amount: -1500, accountId: 'robinhood', merchant: 'ACH Deposit' });
+  const late = inc({ id: '2', date: '2026-09-03', amount: -1500, accountId: 'robinhood', merchant: 'ACH Deposit' });
+  const stray = inc({ id: '3', date: '2026-09-04', amount: -1500, accountId: 'robinhood', merchant: 'ACH Deposit' });
+  const apart = (id: string | null) => id === 'robinhood';
+  assert.equal(paycheckLegsOn(['2026-09-01'], [early], { settlesApart: apart }).total, 1500, 'two days early');
+  assert.equal(paycheckLegsOn(['2026-09-01'], [late], { settlesApart: apart }).total, 1500, 'two days late');
+  assert.equal(paycheckLegsOn(['2026-09-01'], [stray], { settlesApart: apart }).total, 0, 'three days out is a different deposit');
+
+  // A checking account shares the paydays' own clock, so it gets no slack — a
+  // deposit on another day there is a different deposit, not a late settlement.
+  const checkingLate = inc({ id: '3', date: '2026-09-02', amount: -900, accountId: 'checking' });
+  assert.equal(paycheckLegsOn(['2026-09-01'], [checkingLate], { settlesApart: apart }).total, 0);
+});
+
+test('the window does not let an off-clock leg dodge the other exclusions', () => {
+  const apart = () => true;
+  const internal = new Set(['1']);
+  const txns = [
+    inc({ id: '1', date: '2026-09-02', amount: -471, accountId: 'vacation', merchant: 'Deposit from Checking' }),
+    inc({ id: '2', date: '2026-09-02', amount: -364.88, accountId: 'chasecard', merchant: 'Payment Thank You-Mobile' }),
+    inc({ id: '3', date: '2026-09-02', amount: -24.45, accountId: 'robinhood', merchant: 'Credit card cashback rewards' }),
+  ];
+  const { total } = paycheckLegsOn(['2026-09-01'], txns, {
+    settlesApart: apart,
+    isTransfer: (t) => internal.has(t.id),
+    isLiability: (id) => id === 'chasecard',
+  });
+  assert.equal(total, 0, 'self-transfer, card payment and rewards stay out');
+});
+
 test('no paydays or no qualifying inflows totals zero', () => {
   assert.equal(paycheckLegsOn([], [inc({ id: '1', date: '2026-07-31', amount: -100 })]).total, 0);
   assert.equal(paycheckLegsOn(['2026-07-31'], [

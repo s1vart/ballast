@@ -179,6 +179,9 @@ export interface PaycheckLeg {
 // Money the account generated rather than money that arrived from outside.
 const LEG_NOISE_RE = /interest|dividend|cash ?back|reward|\bshares?\b|\bsold\b/i;
 
+const legDayDiff = (a: string, b: string): number =>
+  Math.abs(parse(a).getTime() - parse(b).getTime()) / 86_400_000;
+
 /**
  * Every leg of the paycheck on the given paydays, across ALL accounts.
  *
@@ -190,16 +193,38 @@ const LEG_NOISE_RE = /interest|dividend|cash ?back|reward|\bshares?\b|\bsold\b/i
  * Excluded: internal transfers between the user's own accounts, inflows to
  * credit cards (those are card payments, not income), and interest/dividend
  * drip. What's left is money that genuinely entered from outside.
+ *
+ * `settlesApart` marks accounts whose transactions are dated by a DIFFERENT
+ * reporting system than the one the paydays came from — in practice a
+ * brokerage, which reports through Plaid's investments product rather than
+ * transactions/sync and stamps its own settlement date. Requiring those to
+ * match a payday exactly is a coin flip on whether the brokerage settled the
+ * same day: the $1,500 Robinhood leg of a $4,906.83 paycheck vanished from
+ * take-home whenever it landed a day late, while both Capital One legs — same
+ * product, same clock — matched every time. Those accounts get a few days'
+ * tolerance; everything sharing the paydays' own clock still needs an exact hit.
  */
 export function paycheckLegsOn(
   dates: string[],
   txns: IncomeTxn[],
-  opts: { isTransfer?: (t: IncomeTxn) => boolean; isLiability?: (accountId: string | null) => boolean } = {}
+  opts: {
+    isTransfer?: (t: IncomeTxn) => boolean;
+    isLiability?: (accountId: string | null) => boolean;
+    settlesApart?: (accountId: string | null) => boolean;
+    windowDays?: number;
+  } = {}
 ): { total: number; legs: PaycheckLeg[] } {
   const days = new Set(dates);
+  const windowDays = opts.windowDays ?? 2;
+  // Symmetric on purpose: a brokerage can stamp the deposit either side of the
+  // day payroll left, depending on when its ACH batch settles.
+  const onPayday = (t: IncomeTxn): boolean =>
+    days.has(t.date) ||
+    (!!opts.settlesApart?.(t.accountId) && dates.some((d) => legDayDiff(d, t.date) <= windowDays));
+
   const legs: PaycheckLeg[] = [];
   for (const t of txns) {
-    if (t.amount >= 0 || !days.has(t.date)) continue;
+    if (t.amount >= 0 || !onPayday(t)) continue;
     if (opts.isTransfer?.(t)) continue;                       // moved between own accounts
     if (opts.isLiability?.(t.accountId)) continue;            // paying off a card
     const label = (t.merchant || t.name || '').trim();
