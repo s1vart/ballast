@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeTransfer, findSelfTransferPairs, findSelfTransferPairsDetailed } from './transfers.ts';
+import { looksLikeTransfer, findSelfTransferPairs, findSelfTransferPairsDetailed, namesOwnAccount } from './transfers.ts';
 import type { TransferCandidate } from './transfers.ts';
 
 const t = (o: Partial<TransferCandidate>): TransferCandidate => ({
@@ -119,4 +119,69 @@ test('an institution name must match on a word boundary, not a substring', () =>
   // Genuine mentions still match.
   assert.ok(looksLikeTransfer(t({ name: 'ALLY BANK TRANSFER' }), ['Ally']));
   assert.ok(looksLikeTransfer(t({ name: 'WITHDRAWAL CAPITAL ONE 360' }), ['Capital One']));
+});
+
+// The user's real Capital One layout: checking plus three named savings pots.
+const OWN = [
+  { id: 'chk', names: ['Checking'], mask: '5897' },
+  { id: 'vac', names: ['Vacation'], mask: '3016' },
+  { id: 'tax', names: ['Tax'], mask: '8786' },
+  { id: 'emg', names: ['Emergency Fund', 'Backup'], mask: '6540' },
+  { id: 'card', names: ['Venture X'], mask: '0905' },
+];
+
+test('a row that names another of your own accounts in transfer words is a self-transfer', () => {
+  // Plaid filed this one as TRAVEL; the bank's own description says otherwise.
+  assert.ok(namesOwnAccount(t({ accountId: 'chk', name: 'Withdrawal to Vacation ***********' }), OWN));
+  assert.ok(namesOwnAccount(t({ accountId: 'vac', name: 'Deposit from Checking ***********', amount: -471 }), OWN));
+  // Plaid called this a tax refund. It came out of the user's own "Tax" savings.
+  assert.ok(namesOwnAccount(t({ accountId: 'chk', name: 'Deposit from Tax ***********', amount: -276.25 }), OWN));
+  // A nickname counts, so a renamed pot still resolves.
+  assert.ok(namesOwnAccount(t({ accountId: 'chk', name: 'Withdrawal to Backup ***********' }), OWN));
+  // Last-four works when the bank prints a mask instead of a name.
+  assert.ok(namesOwnAccount(t({ accountId: 'chk', name: 'Online Transfer to SAV ...3016' }), OWN));
+  assert.ok(namesOwnAccount(t({ accountId: 'chk', name: 'TRANSFER FROM CHK XXXX8786' }), OWN));
+});
+
+test('naming an account is not enough without the move phrase', () => {
+  // Real spending whose merchant happens to contain an account name.
+  assert.equal(namesOwnAccount(t({ accountId: 'card', name: 'VACATION RENTALS INC' }), OWN), false);
+  assert.equal(namesOwnAccount(t({ accountId: 'card', name: 'TAX SERVICE LLC' }), OWN), false);
+  assert.equal(namesOwnAccount(t({ accountId: 'card', name: 'Payment to Vacation Express' }), OWN), false);
+  // "Vacation" inside a longer word.
+  assert.equal(namesOwnAccount(t({ accountId: 'chk', name: 'Withdrawal to Vacationville Resort' }), OWN), false);
+  // Money to someone else, described with the same verbs.
+  assert.equal(namesOwnAccount(t({ accountId: 'chk', name: 'Transfer to Patrick Shepherd' }), OWN), false);
+  // An account can't name itself — a lone "Checking" saying "Deposit from Checking".
+  assert.equal(namesOwnAccount(t({ accountId: 'chk', name: 'Deposit from Checking' }), [OWN[0]]), false);
+  // Nothing to match against.
+  assert.equal(namesOwnAccount(t({ accountId: 'chk', name: 'Withdrawal to Vacation' }), []), false);
+});
+
+test('a credit-card purchase never pairs as the sending side of a transfer', () => {
+  const liabilityIds = new Set(['card']);
+  // The real false match: a $9.19 card purchase and a $9.19 deposit into checking a day later.
+  const none = findSelfTransferPairs([
+    t({ id: 'buy', accountId: 'card', amount: 9.19, date: '2026-05-23', name: 'ELAEN K BUSAN CO., LTD.' }),
+    t({ id: 'dep', accountId: 'chk', amount: -9.19, date: '2026-05-22', name: 'ARAN GAIN' }),
+  ], 3, { liabilityIds });
+  assert.deepEqual([...none], []);
+  // Paying the card FROM checking still pairs: the card is the receiving side.
+  const pay = findSelfTransferPairs([
+    t({ id: 'out', accountId: 'chk', amount: 92.48, date: '2026-07-03', name: 'CHASE CREDIT CRD' }),
+    t({ id: 'in', accountId: 'card', amount: -92.48, date: '2026-07-02', name: 'Payment Thank You-Mobile' }),
+  ], 3, { liabilityIds });
+  assert.deepEqual([...pay].sort(), ['in', 'out']);
+  // Without the account list the old behaviour stands.
+  const legacy = findSelfTransferPairs([
+    t({ id: 'buy', accountId: 'card', amount: 9.19, date: '2026-05-23' }),
+    t({ id: 'dep', accountId: 'chk', amount: -9.19, date: '2026-05-22' }),
+  ]);
+  assert.deepEqual([...legacy].sort(), ['buy', 'dep']);
+  // The detailed variant applies the same rule.
+  const detailed = findSelfTransferPairsDetailed([
+    t({ id: 'buy', accountId: 'card', amount: 9.19, date: '2026-05-23' }),
+    t({ id: 'dep', accountId: 'chk', amount: -9.19, date: '2026-05-22' }),
+  ], 3, { liabilityIds });
+  assert.deepEqual(detailed, []);
 });

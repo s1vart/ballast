@@ -1,11 +1,13 @@
 import * as SQLite from 'expo-sqlite';
-import { isRetirement } from './types';
+import { isRetirement, isLiability } from './types';
 import type { Account, PlaidAccount } from './types';
 import type { PaycheckConfig, Recurring } from './logic/finance';
 import type { Filing } from './logic/tax';
 import { categoryPalette } from './theme';
-import { suggestEnvelope, isSpendPfc, isTransfer as isTransferPfc, STANDARD_ENVELOPES } from './logic/categorize';
-import { looksLikeTransfer, findSelfTransferPairs } from './logic/transfers';
+import { suggestEnvelope, STANDARD_ENVELOPES } from './logic/categorize';
+import type { OwnAccount } from './logic/transfers';
+import { planRecategorize, payeeOf } from './logic/recategorize';
+import type { PlanRow } from './logic/recategorize';
 import { normName, sameMerchant } from './logic/merchants';
 import { resolveGoalAccountId } from './logic/goals';
 import type { BudgetPeriod } from './logic/budgetPeriod';
@@ -357,10 +359,9 @@ export interface TxnRule {
   updatedAt: string;
 }
 
-/** The payee a rule keys on: Plaid's cleaned merchant when present, else the raw
- *  name. Empty string means "not ruleable" (nothing to match on). */
-export const payeeOf = (t: { merchant?: string | null; name?: string | null }): string =>
-  (t.merchant || t.name || '').trim();
+// payeeOf lives with the categorizer (logic/recategorize.ts); re-exported so
+// callers keep one import.
+export { payeeOf };
 
 /** Repeating charges the user dismissed as not-a-subscription. */
 export async function getIgnoredCharges(): Promise<Array<{ key: string; label: string }>> {
@@ -398,13 +399,6 @@ async function putTxnRule(db: SQLite.SQLiteDatabase, payee: string, envelopeId: 
        excluded=excluded.excluded, updatedAt=excluded.updatedAt;`,
     [key, payee, envelopeId, excluded ? 1 : 0]
   );
-}
-
-/** The rule governing a payee, or null. Prefix-tolerant via sameMerchant, so
- *  "ZELLE TO SAM" still matches "ZELLE TO SAM 4471" as Plaid's names drift. */
-export function ruleFor(payee: string, rules: TxnRule[]): TxnRule | null {
-  if (!payee) return null;
-  return rules.find((r) => sameMerchant(r.key, payee)) ?? null;
 }
 
 export async function deleteTxnRule(key: string) {
@@ -1009,132 +1003,41 @@ export async function ensureStandardEnvelopes() {
 }
 
 /**
- * Recompute envelope assignment for every transaction the user hasn't pinned.
- *
- * Three layers, highest priority first:
- *   1. A rule for the payee — the user already decided this one; it also carries
- *      their decisions across a re-link, when every row comes back unpinned.
- *   2. Detected self-transfer (name pattern, own-institution name, or an
- *      equal-and-opposite counterpart in another of their accounts) — excluded,
- *      because Plaid regularly tags these as ordinary spending.
- *   3. Plaid's category, as before.
- *
- * Pinned rows are left exactly as the user set them.
+ * Put every synced transaction where it belongs — see planRecategorize for the
+ * rules and their order. This function only loads the inputs and applies the
+ * plan; the decision itself is pure and unit-tested, and can be run against a
+ * copy of a real database before it ships.
  */
 export async function recategorize() {
   const db = await getDb();
   const envelopes = await getCategories();
   const rules = await getTxnRules();
+  const rows = await db.getAllAsync<PlanRow>(
+    'SELECT id, accountId, name, merchant, amount, date, pfc, pfcDetailed, envelopeId, excluded, pinned, isTransfer FROM transactions;'
+  );
+  // Every account, hidden ones included: a hidden savings pot is still the
+  // user's own, and a transfer into it is still not spending.
+  const accounts = await db.getAllAsync<{
+    id: string; name: string; nickname: string | null; mask: string | null; type: string | null;
+    institution: string | null; source: string;
+  }>('SELECT id, name, nickname, mask, type, institution, source FROM accounts;');
+  const institutions = [...new Set(accounts.filter((a) => a.source === 'plaid' && a.institution).map((a) => a.institution!))];
+  const ownAccounts: OwnAccount[] = accounts.map((a) => ({
+    id: a.id, names: [a.name, a.nickname ?? ''].filter((n) => n.trim().length > 0), mask: a.mask,
+  }));
+  const liabilityIds = new Set(accounts.filter(isLiability).map((a) => a.id));
 
-  type Row = {
-    id: string; accountId: string | null; name: string | null; merchant: string | null;
-    amount: number; date: string; pfc: string | null; pfcDetailed: string | null;
-    envelopeId: string | null; excluded: number; isTransfer: number;
-  };
-  // Pairing looks at ALL transactions — a pinned row is still a valid
-  // counterpart for an unpinned one.
-  const all = await db.getAllAsync<Row>(
-    'SELECT id, accountId, name, merchant, amount, date, pfc, pfcDetailed, envelopeId, excluded, isTransfer FROM transactions;'
-  );
-  const rows = await db.getAllAsync<Row>(
-    'SELECT id, accountId, name, merchant, amount, date, pfc, pfcDetailed, envelopeId, excluded, isTransfer FROM transactions WHERE pinned=0;'
-  );
-  const pinnedRows = await db.getAllAsync<Row>(
-    'SELECT id, accountId, name, merchant, amount, date, pfc, pfcDetailed, envelopeId, excluded, isTransfer FROM transactions WHERE pinned=1;'
-  );
-
-  const institutions = (await db.getAllAsync<{ institution: string | null }>(
-    "SELECT DISTINCT institution FROM accounts WHERE institution IS NOT NULL AND source='plaid';"
-  )).map((r) => r.institution!).filter(Boolean);
-  const paired = findSelfTransferPairs(all);
+  const updates = planRecategorize({ rows, rules, envelopes, institutions, ownAccounts, liabilityIds });
+  if (updates.length === 0) return;
 
   // Takes the transaction handle explicitly. withExclusiveTransactionAsync runs
   // on a SEPARATE connection (expo-sqlite sets useNewConnection:true), so a
   // write issued through the outer `db` while the transaction holds the lock
   // fails with "database is locked" and rolls the whole pass back.
-  //
-  // isTransfer is cleared here too. A rule is the user saying where this payee's
-  // money goes, which by definition is not an internal move — leaving the flag
-  // set left every other transaction from that payee greyed out and labelled
-  // "Transfer" in the list, and hid them from recurring-charge detection.
-  const apply = async (h: SQLite.SQLiteDatabase, id: string, envelopeId: string | null, excluded: number) =>
-    h.runAsync('UPDATE transactions SET envelopeId=?, excluded=?, isTransfer=0 WHERE id=?;', [envelopeId, excluded, id]);
-
-  const isTransferRow = (r: Row): boolean =>
-    paired.has(r.id) || looksLikeTransfer(r, institutions) || isTransferPfc(r.pfc);
-
-  /** Not spend, and not a bill. `excluded` is deliberately cleared: setting it
-   *  made the transactions list render self-transfers as "Bill", since that
-   *  screen treats excluded=1 as the user calling it one. envelopeId=NULL by
-   *  itself already keeps the row out of every budget total. */
-  const markTransfer = (h: SQLite.SQLiteDatabase, id: string) =>
-    h.runAsync('UPDATE transactions SET envelopeId=NULL, excluded=0, isTransfer=1 WHERE id=?;', [id]);
-
   await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
-    // --- unpinned rows: full categorization ---
-    for (const r of rows) {
-      const rule = ruleFor(payeeOf(r), rules);
-      if (rule) {
-        if (r.envelopeId !== rule.envelopeId || r.excluded !== rule.excluded || r.isTransfer !== 0) {
-          await apply(txn, r.id, rule.envelopeId, rule.excluded);
-        }
-        continue;
-      }
-
-      if (isTransferRow(r)) {
-        if (r.envelopeId !== null || r.excluded !== 0 || r.isTransfer !== 1) await markTransfer(txn, r.id);
-        continue;
-      }
-
-      if (r.isTransfer !== 0) await txn.runAsync('UPDATE transactions SET isTransfer=0 WHERE id=?;', [r.id]);
-
-      if (!isSpendPfc(r.pfc)) {
-        if (r.envelopeId !== null) await txn.runAsync('UPDATE transactions SET envelopeId=NULL WHERE id=?;', [r.id]);
-      } else if (r.envelopeId === null) {
-        const env = suggestEnvelope(r.pfc, r.pfcDetailed, envelopes);
-        if (env) await txn.runAsync('UPDATE transactions SET envelopeId=? WHERE id=?;', [env, r.id]);
-      }
-    }
-
-    // --- pinned rows: ONLY provable transfers, nothing else ---
-    // A pin means "the user chose this category, don't overwrite it". The bar to
-    // override that is PAIRING — an equal-and-opposite counterpart in another of
-    // their own accounts — because that is the only evidence that actually
-    // proves the money never left their control.
-    //
-    // Name and pfc heuristics are explicitly NOT enough here. Zelle rent to a
-    // roommate matches /zelle/ and a mortgage is tagged LOAN_PAYMENTS, so using
-    // them wiped real, hand-categorized spending out of its envelope on the very
-    // next sync — and re-categorizing it just started the cycle again.
-    for (const r of pinnedRows) {
-      if (paired.has(r.id)) {
-        if (r.envelopeId !== null || r.excluded !== 0 || r.isTransfer !== 1) await markTransfer(txn, r.id);
-        continue;
-      }
-      // No counterpart, so the pin stands — and a pin IS the user saying this is
-      // not an internal move. The flag has to come back off with it. Skipping
-      // these rows entirely left isTransfer=1 set forever on anything Plaid had
-      // mis-tagged: a Klarna payment (LOAN_PAYMENTS, which TRANSFER_PFC counts
-      // as a transfer) filed into Shopping by hand still rendered greyed out,
-      // and stayed invisible to charge detection, with no way to clear it.
-      //
-      // Clearing the flag is not enough on its own, though. A row whose
-      // envelopeId was nulled BEFORE that fix — or by any earlier pass — never
-      // gets it back, because pinned rows skip the rule loop above, and the
-      // list greys anything non-spend that has no envelope. So a pin with
-      // nothing left on it is healed from the payee rule, which is the user's
-      // own recorded choice rather than a heuristic.
-      //
-      // Deliberately only when there is nothing to lose (no envelope, not
-      // excluded): re-applying the rule to a pin that still HAS an envelope
-      // would silently move a row the user set by hand, whenever a later
-      // categorization of the same payee rewrote the rule.
-      const pinnedRule = ruleFor(payeeOf(r), rules);
-      if (r.envelopeId === null && r.excluded === 0 && pinnedRule?.envelopeId != null) {
-        await apply(txn, r.id, pinnedRule.envelopeId, pinnedRule.excluded);
-        continue;
-      }
-      if (r.isTransfer !== 0) await txn.runAsync('UPDATE transactions SET isTransfer=0 WHERE id=?;', [r.id]);
+    for (const u of updates) {
+      await txn.runAsync('UPDATE transactions SET envelopeId=?, excluded=?, isTransfer=? WHERE id=?;',
+        [u.envelopeId, u.excluded, u.isTransfer, u.id]);
     }
   }), 'recategorize');
 }
@@ -1183,7 +1086,15 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
            accountId=excluded.accountId, name=excluded.name, merchant=excluded.merchant,
            amount=excluded.amount, date=excluded.date, pending=excluded.pending,
            pendingTxId=excluded.pendingTxId, pfc=excluded.pfc, pfcDetailed=excluded.pfcDetailed,
-           envelopeId=COALESCE(transactions.envelopeId, excluded.envelopeId);`,
+           -- A re-delivered row keeps its envelope. A row with none only takes the
+           -- suggestion when nothing decided it should have none: recategorize
+           -- nulls the envelope on transfers, and the user nulls it by pinning or
+           -- excluding, and COALESCE alone re-filed the vacation-fund transfer
+           -- under Other every time Plaid re-sent it.
+           envelopeId=CASE
+             WHEN transactions.envelopeId IS NOT NULL THEN transactions.envelopeId
+             WHEN transactions.isTransfer=1 OR transactions.pinned=1 OR transactions.excluded=1 THEN NULL
+             ELSE excluded.envelopeId END;`,
         [t.id, t.account_id, t.name, t.merchant, t.amount, t.date, t.pending ? 1 : 0,
          t.pending_transaction_id, t.pfc, t.pfc_detailed, suggested]
       );

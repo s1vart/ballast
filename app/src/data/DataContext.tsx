@@ -246,7 +246,17 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         const n = await db.pruneStalePending();
         if (n > 0) console.log('[ballast] pruned', n, 'stale pending row(s)');
       } catch { /* first run / empty db */ }
-      try { await db.recategorize(); } catch { /* first run / empty db */ }
+      try {
+        await db.recategorize();
+      } catch (e) {
+        // Not "first run": the tables exist by now. A categorizer that throws
+        // leaves every row wherever the last pass put it, and a silent catch
+        // makes that look like a healthy screen. Say so where sync errors show.
+        setSyncErrors((prev) => [...prev.filter((x) => x.item_id !== 'categorize'), {
+          item_id: 'categorize', institution: 'Categorizer', code: 'RECATEGORIZE_FAILED',
+          message: String(e).slice(0, 140), needsRelink: false,
+        }]);
+      }
       await refresh();
       let forced = false;
       for (const delay of [0, 2500, 5000, 10000, 20000, 30000]) {
@@ -457,7 +467,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     // outside — a payroll deposit into a brokerage is TRANSFER_IN but is not an
     // internal move. Having a matching counterpart in another of the user's own
     // accounts is the actual test, and it's what kept the $1,500 leg out.
-    const selfMoved = findSelfTransferPairs(pairingTxns);
+    const selfMoved = findSelfTransferPairs(pairingTxns, 3, { liabilityIds });
     // Brokerage rows arrive through Plaid's investments product, which stamps
     // the brokerage's own settlement date rather than the date payroll left.
     // Demanding an exact match against a payday taken from transactions/sync
@@ -521,7 +531,7 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     // not exist. Only the part arriving as a transfer FROM checking counts.
     // (The Goals screen still shows each goal's full contribution; that's the
     // goal's progress, a different question from what leaves checking.)
-    const detailedPairs = findSelfTransferPairsDetailed(pairingTxns);
+    const detailedPairs = findSelfTransferPairsDetailed(pairingTxns, 3, { liabilityIds });
 
     /**
      * Is this goal's money coming from somewhere other than checking?

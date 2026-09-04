@@ -73,6 +73,55 @@ export function looksLikeTransfer(t: TransferCandidate, institutions: string[] =
   });
 }
 
+/** One of the user's own linked accounts, as the naming check sees it. */
+export interface OwnAccount {
+  id: string;
+  names: string[];      // the bank's name for it, plus any nickname the user gave it
+  mask: string | null;  // last four digits, when the bank reports them
+}
+
+// Words a bank uses when it moves money between two accounts, followed by the
+// direction. "Withdrawal to Vacation", "Deposit from Checking", "Transfer to
+// SAV ...3016" — never how a purchase is described.
+const MOVE_PHRASE = String.raw`\b(?:withdrawal|deposit|transfer|xfer|contribution)\s+(?:to|from)\b`;
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * The transaction says, in the bank's own words, that money moved to or from
+ * ANOTHER account the user has linked — "Withdrawal to Vacation" sitting in
+ * checking, when a savings account named Vacation is on the account list.
+ *
+ * This is the strongest evidence short of a matched counterpart, and unlike
+ * the counterpart it is available the moment the row arrives, before the other
+ * side has synced. Plaid filed exactly that row under TRAVEL, and the app put
+ * it in a spending envelope: a transfer to the user's own vacation fund
+ * counted as a vacation.
+ *
+ * The move phrase is required, not just the account name: an account called
+ * "Tax" or "Vacation" would otherwise match TAX SERVICE LLC or VACATION
+ * RENTALS INC, and those are real spending. The named account must also be a
+ * different account from the one the row is in, so a name shared across banks
+ * ("Checking" at two institutions) still resolves to a genuine other account.
+ */
+export function namesOwnAccount(t: TransferCandidate, own: OwnAccount[]): boolean {
+  const text = `${t.name ?? ''} ${t.merchant ?? ''}`;
+  const m = new RegExp(`${MOVE_PHRASE}(.{0,40})`, 'i').exec(text);
+  if (!m) return false;
+  const after = m[1];
+  return own.some((a) => {
+    if (a.id === t.accountId) return false;
+    const byName = a.names.some((raw) => {
+      const name = raw.trim();
+      if (name.length < 3) return false;
+      return new RegExp(`(^|[^a-z0-9])${escapeRe(name).replace(/\\?\s+/g, '\\s*')}([^a-z0-9]|$)`, 'i').test(after);
+    });
+    if (byName) return true;
+    const mask = (a.mask ?? '').trim();
+    if (!/^\d{4}$/.test(mask)) return false;
+    return new RegExp(`(^|[^0-9])${mask}([^0-9]|$)`).test(after);
+  });
+}
+
 const dayDiff = (a: string, b: string): number =>
   Math.abs(Date.parse(`${a}T00:00:00`) - Date.parse(`${b}T00:00:00`)) / 86_400_000;
 
@@ -98,12 +147,25 @@ export interface TransferPair {
  * which. Needed to tell a goal funded BY CHECKING from one funded directly by
  * payroll — only the former is money actually leaving checking.
  */
-export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowDays = 3): TransferPair[] {
+export interface PairingOptions {
+  /** Accounts that are debts (credit cards, loans). Money LEAVING one of these
+   *  is a purchase or a cash advance, never the sending side of a transfer —
+   *  a $9.19 card purchase paired with a $9.19 deposit into checking the next
+   *  day, and both rows vanished from the budget as an "internal move". Money
+   *  ARRIVING on one is a payment from another account and still pairs. */
+  liabilityIds?: Set<string>;
+}
+
+const canSend = (t: TransferCandidate, opts: PairingOptions): boolean =>
+  !(t.accountId && opts.liabilityIds?.has(t.accountId));
+
+export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowDays = 3, opts: PairingOptions = {}): TransferPair[] {
   const pairs: TransferPair[] = [];
   const claimed = new Set<string>();
   const byAmount = new Map<number, TransferCandidate[]>();
   for (const t of txns) {
     if (!t.amount || isTradeActivity(t)) continue;
+    if (t.amount > 0 && !canSend(t, opts)) continue;
     const cents = Math.round(Math.abs(t.amount) * 100);
     const list = byAmount.get(cents);
     if (list) list.push(t); else byAmount.set(cents, [t]);
@@ -132,12 +194,13 @@ export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowD
   return pairs;
 }
 
-export function findSelfTransferPairs(txns: TransferCandidate[], windowDays = 3): Set<string> {
+export function findSelfTransferPairs(txns: TransferCandidate[], windowDays = 3, opts: PairingOptions = {}): Set<string> {
   const paired = new Set<string>();
   // Bucket by absolute amount in cents — only equal-magnitude rows can pair.
   const byAmount = new Map<number, TransferCandidate[]>();
   for (const t of txns) {
     if (!t.amount || isTradeActivity(t)) continue;
+    if (t.amount > 0 && !canSend(t, opts)) continue;
     const cents = Math.round(Math.abs(t.amount) * 100);
     const list = byAmount.get(cents);
     if (list) list.push(t); else byAmount.set(cents, [t]);
