@@ -130,9 +130,15 @@ function SyncBanner({
   repairingItem: string | null;
 }) {
   const relink = errors.filter((e) => e.needsRelink);
-  const transient = errors.filter((e) => !e.needsRelink);
+  // Failures inside the app itself (an outdated server, a categorizer pass that
+  // threw) carry their own explanation and do NOT clear on their own — the
+  // bank-flavoured "couldn't refresh just now" line would hide exactly what
+  // they exist to say.
+  const isInternal = (e: SyncError) => e.item_id === 'server' || e.item_id === 'categorize';
+  const internal = errors.filter((e) => !e.needsRelink && isInternal(e));
+  const transient = errors.filter((e) => !e.needsRelink && !isInternal(e));
 
-  if (relink.length === 0 && transient.length === 0 && !serverUnreachable) return null;
+  if (relink.length === 0 && transient.length === 0 && internal.length === 0 && !serverUnreachable) return null;
 
   return (
     <View style={styles.bannerWrap}>
@@ -169,6 +175,12 @@ function SyncBanner({
           {`${transient.map((e) => e.institution ?? 'A bank').join(', ')} couldn’t refresh just now — it should clear on its own.`}
         </Text>
       ) : null}
+
+      {internal.map((e) => (
+        <Text key={e.item_id} style={styles.bannerSoft}>
+          {`${e.institution ?? 'Ballast'}: ${e.message}`}
+        </Text>
+      ))}
 
       {serverUnreachable ? (
         <Text style={styles.bannerSoft}>Can’t reach the server — showing the last synced balances.</Text>
