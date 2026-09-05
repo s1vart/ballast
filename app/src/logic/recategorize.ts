@@ -123,6 +123,41 @@ function decide(
   };
 }
 
+/** A payee rule the user has since contradicted everywhere, and the rows it
+ *  had filed. */
+export interface OrphanedRule extends PlanRule {
+  filedIds: string[];          // unpinned rows sitting where the rule put them
+}
+
+/**
+ * Rules that were one-offs.
+ *
+ * Before a filing had a scope, every hand-filing wrote a rule for the whole
+ * payee, and the pin that made it could be lost when the pending row posted.
+ * A toothbrush and a water flosser filed under Health became "all Amazon is
+ * Health": seven orders re-filed, while the one Amazon row the user later
+ * pinned by hand says Groceries. A rule that every remaining pin of its payee
+ * disagrees with was the odd one out, not the pins.
+ *
+ * Only the envelope is compared: "uncategorized" and "bill" are both non-spend,
+ * and a pin choosing one over the other is no vote against a non-spend rule.
+ * Pinned rows the transfer detector overruled (isTransfer=1) are not evidence.
+ * A rule with no pinned rows at all is left alone: nothing contradicts it.
+ */
+export function orphanedRules(rows: PlanRow[], rules: PlanRule[]): OrphanedRule[] {
+  const out: OrphanedRule[] = [];
+  for (const rule of rules) {
+    const mine = rows.filter((r) => !r.isTransfer && sameMerchant(rule.key, payeeOf(r)));
+    const pins = mine.filter((r) => r.pinned);
+    if (pins.length === 0 || pins.some((p) => p.envelopeId === rule.envelopeId)) continue;
+    const filedIds = mine
+      .filter((r) => !r.pinned && r.envelopeId === rule.envelopeId && (rule.envelopeId !== null || r.excluded === rule.excluded))
+      .map((r) => r.id);
+    out.push({ ...rule, filedIds });
+  }
+  return out;
+}
+
 /** Every row whose stored state differs from where it belongs. Idempotent: run
  *  it on its own output and it returns nothing. */
 export function planRecategorize(input: PlanInput): PlanUpdate[] {

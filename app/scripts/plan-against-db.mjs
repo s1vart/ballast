@@ -9,7 +9,7 @@
 // Works on the copy only (it applies the plan there to prove the second pass is
 // empty). Needs Node 22.5+ for node:sqlite.
 import { DatabaseSync } from 'node:sqlite';
-import { planRecategorize } from '../src/logic/recategorize.ts';
+import { planRecategorize, orphanedRules } from '../src/logic/recategorize.ts';
 import { isLiability } from '../src/types.ts';
 
 const path = process.argv[2];
@@ -30,6 +30,15 @@ const toInput = (d) => ({
   liabilityIds: new Set(d.accounts.filter(isLiability).map((a) => a.id)),
 });
 
+// Mirrors db.ts datafix3: one-off rules dropped, the rows they filed handed back bare.
+{
+  const pre = load();
+  for (const o of orphanedRules(pre.rows, pre.rules)) {
+    console.log(`orphaned rule: ${o.key} (env=${o.envelopeId ?? '∅'} ex=${o.excluded}) — ${o.filedIds.length} row(s) handed back`);
+    for (const id of o.filedIds) db.prepare('UPDATE transactions SET envelopeId=NULL, excluded=0 WHERE id=?').run(id);
+    db.prepare('DELETE FROM txn_rules WHERE key=?').run(o.key);
+  }
+}
 const d = load();
 const acctName = Object.fromEntries(d.accounts.map((a) => [a.id, a.nickname || a.name]));
 const rowById = Object.fromEntries(d.rows.map((r) => [r.id, r]));

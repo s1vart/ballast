@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planRecategorize } from './recategorize.ts';
+import { planRecategorize, orphanedRules } from './recategorize.ts';
 import type { PlanRow, PlanInput } from './recategorize.ts';
 
 // The user's real accounts, as they sit in the accounts table.
@@ -144,4 +144,38 @@ test('the plan is idempotent', () => {
     return u ? { ...r, envelopeId: u.envelopeId, excluded: u.excluded, isTransfer: u.isTransfer } : r;
   });
   assert.deepEqual(plan(applied), []);
+});
+
+test('a rule that every hand-filed row of its payee contradicts was the one-off', () => {
+  const amazon = (o: Partial<PlanRow> & { id: string }) =>
+    row({ merchant: 'Amazon', name: 'Amazon.com*5Q9GE06D0', pfc: 'GENERAL_MERCHANDISE', ...o });
+  const rows = [
+    amazon({ id: 'food', envelopeId: 'groceries', pinned: 1 }),   // filed by hand, later
+    amazon({ id: 'a1', envelopeId: 'health' }),                   // fanned out by the rule
+    amazon({ id: 'a2', envelopeId: 'health' }),
+    amazon({ id: 'kept', envelopeId: 'shopping' }),               // never touched by the rule
+    row({ id: 'prime', merchant: 'Amazon Prime', envelopeId: 'subscriptions', pinned: 1 }), // a different merchant
+    row({ id: 'c1', merchant: 'Costco', envelopeId: 'groceries', pinned: 1 }),
+    row({ id: 'c2', merchant: 'Costco', envelopeId: 'shopping', pinned: 1 }),
+    row({ id: 'c3', merchant: 'Costco', envelopeId: 'groceries' }),
+    row({ id: 'w1', merchant: 'Walmart', envelopeId: 'groceries' }),
+    row({ id: 'p1', merchant: 'Patrick Shepherd', pfc: 'TRANSFER_OUT', envelopeId: null, excluded: 0, pinned: 1 }),
+    row({ id: 'p2', merchant: 'Patrick Shepherd', pfc: 'TRANSFER_OUT', envelopeId: null, excluded: 1 }),
+  ];
+  const orphans = orphanedRules(rows, [
+    { key: 'amazon', envelopeId: 'health', excluded: 0 },
+    { key: 'costco', envelopeId: 'groceries', excluded: 0 },   // one pin agrees, one dissents: stays
+    { key: 'walmart', envelopeId: 'groceries', excluded: 0 },  // no pins: nothing contradicts it
+    { key: 'patrickshepherd', envelopeId: null, excluded: 1 }, // the pin is non-spend too: stays
+  ]);
+  assert.deepEqual(orphans.map((o) => o.key), ['amazon']);
+  assert.deepEqual([...orphans[0].filedIds].sort(), ['a1', 'a2']);
+});
+
+test('a pinned row the transfer detector overruled is not evidence about a rule', () => {
+  const orphans = orphanedRules([
+    row({ id: 'x', merchant: 'Robinhood', pfc: 'TRANSFER_OUT', envelopeId: null, pinned: 1, isTransfer: 1 }),
+    row({ id: 'y', merchant: 'Robinhood', envelopeId: 'shopping' }),
+  ], [{ key: 'robinhood', envelopeId: 'shopping', excluded: 0 }]);
+  assert.deepEqual(orphans, []);
 });

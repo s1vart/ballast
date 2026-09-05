@@ -6,7 +6,7 @@ import type { Filing } from './logic/tax';
 import { categoryPalette } from './theme';
 import { suggestEnvelope, STANDARD_ENVELOPES } from './logic/categorize';
 import type { OwnAccount } from './logic/transfers';
-import { planRecategorize, payeeOf } from './logic/recategorize';
+import { planRecategorize, orphanedRules, payeeOf } from './logic/recategorize';
 import type { PlanRow } from './logic/recategorize';
 import { normName, sameMerchant } from './logic/merchants';
 import { resolveGoalAccountId } from './logic/goals';
@@ -482,6 +482,22 @@ async function runDataFixes(db: SQLite.SQLiteDatabase) {
       }
     }
     await db.runAsync("INSERT INTO settings (key,value) VALUES ('datafix2','true') ON CONFLICT(key) DO UPDATE SET value='true';");
+  }
+
+  // datafix3: rules that were one-offs (see orphanedRules). Their rows are
+  // handed back bare; the launch-time recategorize suggests an envelope from
+  // the bank's category, as for any other bare row. Filing has had a scope
+  // since 2026-09-04, so a one-off no longer writes a rule in the first place.
+  if (!(await ranFix('datafix3'))) {
+    const rows = await db.getAllAsync<PlanRow>(
+      'SELECT id, accountId, name, merchant, amount, date, pfc, pfcDetailed, envelopeId, excluded, pinned, isTransfer FROM transactions;'
+    );
+    const rules = await db.getAllAsync<{ key: string; envelopeId: string | null; excluded: number }>('SELECT key, envelopeId, excluded FROM txn_rules;');
+    for (const o of orphanedRules(rows, rules)) {
+      for (const id of o.filedIds) await db.runAsync('UPDATE transactions SET envelopeId=NULL, excluded=0 WHERE id=?;', [id]);
+      await db.runAsync('DELETE FROM txn_rules WHERE key=?;', [o.key]);
+    }
+    await markFix('datafix3');
   }
 }
 
@@ -1235,19 +1251,22 @@ export async function setTxnBudgetMonth(id: string, month: string | null) {
 
 // User assigns a spending envelope by hand → pin it, and it's spend (not a bill).
 // Also records a rule so the same payee lands there next time, and after a re-link.
-export async function setTxnEnvelope(id: string, envelopeId: string | null) {
+/** File one transaction by hand. The row is pinned either way; `forPayee`
+ *  also writes the payee rule, so the payee's other unpinned rows follow (now
+ *  and as new ones arrive). Every filing used to write the rule, which turned
+ *  one toothbrush order into "all Amazon is Health" — so the default is the
+ *  row alone, and the sheet asks. */
+export async function setTxnEnvelope(id: string, envelopeId: string | null, forPayee = false) {
   const db = await getDb();
   const t = await db.getFirstAsync<BankTxn>('SELECT * FROM transactions WHERE id=?;', [id]);
   await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
     await txn.runAsync('UPDATE transactions SET envelopeId=?, excluded=0, pinned=1 WHERE id=?;', [envelopeId, id]);
-    if (t) await putTxnRule(txn, payeeOf(t), envelopeId, false);
+    if (t && forPayee) await putTxnRule(txn, payeeOf(t), envelopeId, false);
   }), 'setTxnEnvelope');
-  await recategorize(); // fan the new rule out to this payee's other transactions
+  await recategorize(); // fan a new rule out to this payee's other transactions
 }
 
-// User marks a transaction as a bill/necessity (or unmarks it). When excluded it
-// leaves every spending envelope and never counts toward discretionary spend.
-export async function setTxnExcluded(id: string, excluded: boolean) {
+export async function setTxnExcluded(id: string, excluded: boolean, forPayee = false) {
   const db = await getDb();
   const t = await db.getFirstAsync<BankTxn>('SELECT * FROM transactions WHERE id=?;', [id]);
   await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
@@ -1256,9 +1275,9 @@ export async function setTxnExcluded(id: string, excluded: boolean) {
     } else {
       await txn.runAsync('UPDATE transactions SET excluded=0, pinned=1 WHERE id=?;', [id]);
     }
-    // Un-excluding is an explicit "this IS spend" — recorded so the transfer
-    // heuristics below don't just re-exclude it on the next sync.
-    if (t) await putTxnRule(txn, payeeOf(t), excluded ? null : (t.envelopeId ?? null), excluded);
+    // The pin alone keeps the transfer heuristics from re-excluding this row;
+    // a rule is only for the payee's OTHER rows.
+    if (t && forPayee) await putTxnRule(txn, payeeOf(t), excluded ? null : (t.envelopeId ?? null), excluded);
   }), 'setTxnExcluded');
   await recategorize();
 }

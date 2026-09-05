@@ -45,6 +45,10 @@ export function TransactionsList() {
   const { toast } = useFeedback();
   const [syncing, setSyncing] = useState(false);
   const [picking, setPicking] = useState<BankTxn | null>(null);
+  // Whether a filing is for this row alone or becomes the payee's rule. Starts
+  // at the row alone: a rule for the whole payee was the default once, and one
+  // toothbrush order filed under Health re-filed every other Amazon order too.
+  const [scope, setScope] = useState<'one' | 'all'>('one');
   // Re-render every 15s so the "synced Xs ago" stamp ticks up while idle.
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const id = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(id); }, []);
@@ -57,6 +61,9 @@ export function TransactionsList() {
     : null;
 
   const catName = useCallback((id: string | null) => categories.find((c) => c.id === id)?.name ?? null, [categories]);
+  const payeeLabel = picking ? (picking.merchant || picking.name || 'this payee') : '';
+  const forPayee = scope === 'all';
+  const filed = (what: string) => toast(forPayee ? `${what} · all ${payeeLabel}` : what);
 
   const sync = useCallback(async () => {
     if (syncing) return;
@@ -109,7 +116,7 @@ export function TransactionsList() {
             const sub = rec?.kind === 'subscription';
             const label = cardPay ? 'Card Payment' : xfer ? 'Transfer' : bill ? 'Bill' : auto ? humanizeCategory(t.pfc, t.pfcDetailed) : catName(t.envelopeId) ?? humanizeCategory(t.pfc, t.pfcDetailed);
             return (
-              <Pressable key={t.id} onPress={() => setPicking(t)} style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}>
+              <Pressable key={t.id} onPress={() => { setScope('one'); setPicking(t); }} style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}>
                 <View style={styles.rowMain}>
                   <View style={styles.nameRow}>
                     <Text style={[styles.merchant, nonSpend && styles.muted]} numberOfLines={1}>{t.merchant || t.name}</Text>
@@ -137,14 +144,28 @@ export function TransactionsList() {
         {picking ? (
           <>
             <Text style={styles.pickSub}>{picking.merchant || picking.name} · {money(Math.abs(picking.amount))}</Text>
-            <Text style={styles.pickHint}>Put it in a spending envelope, mark it a one-off bill, or set it to repeat.</Text>
+            <Text style={styles.pickHint}>Put it in a spending envelope, mark it a bill, or set it to repeat.</Text>
+
+            {/* Scope comes first because tapping an envelope closes the sheet. */}
+            <Text style={styles.pickDivider}>Applies to</Text>
+            <View style={styles.chips}>
+              <Chip label="Just this one" selected={!forPayee} onPress={() => setScope('one')} />
+              <Chip label={`All ${payeeLabel}`} selected={forPayee} onPress={() => setScope('all')} />
+            </View>
+            <Text style={styles.pickHint}>
+              {forPayee
+                ? `Every ${payeeLabel} transaction, now and as new ones arrive, except ones you filed by hand.`
+                : `Only this transaction. Other ${payeeLabel} transactions stay where they are.`}
+            </Text>
+
+            <Text style={styles.pickDivider}>Envelope</Text>
             <View style={styles.chips}>
               {categories.map((c) => (
                 <Chip
                   key={c.id}
                   label={c.name}
                   selected={picking.excluded !== 1 && !matched && picking.envelopeId === c.id}
-                  onPress={async () => { await reassignTransaction(picking.id, c.id); if (matched) await deleteRecurring(matched.id); setPicking(null); }}
+                  onPress={async () => { await reassignTransaction(picking.id, c.id, forPayee); if (matched) await deleteRecurring(matched.id); filed(`Filed under ${c.name}`); setPicking(null); }}
                 />
               ))}
             </View>
@@ -152,14 +173,14 @@ export function TransactionsList() {
             <Text style={styles.pickDivider}>Not spending</Text>
             <View style={styles.chips}>
               <Chip
-                label="Bill / necessity (one-off)"
+                label="Bill / necessity"
                 selected={picking.excluded === 1 && !matched}
-                onPress={async () => { if (matched) await deleteRecurring(matched.id); await setTransactionExcluded(picking.id, true); setPicking(null); }}
+                onPress={async () => { if (matched) await deleteRecurring(matched.id); await setTransactionExcluded(picking.id, true, forPayee); filed('Marked as a bill'); setPicking(null); }}
               />
               <Chip
                 label="Uncategorized"
                 selected={picking.excluded !== 1 && picking.envelopeId === null && !matched}
-                onPress={async () => { await reassignTransaction(picking.id, null); if (matched) await deleteRecurring(matched.id); setPicking(null); }}
+                onPress={async () => { await reassignTransaction(picking.id, null, forPayee); if (matched) await deleteRecurring(matched.id); filed('Left uncategorized'); setPicking(null); }}
               />
             </View>
 

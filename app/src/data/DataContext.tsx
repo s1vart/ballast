@@ -94,8 +94,8 @@ export interface BallastData {
   syncErrors: SyncError[];     // institutions that failed on the last sync (empty = all healthy)
   itemStatuses: ItemStatus[];  // per-institution freshness — a bank can be error-free AND stale
   serverUnreachable: boolean;  // the whole backend is down/off-VPN, distinct from a per-bank failure
-  reassignTransaction: (id: string, envelopeId: string | null) => Promise<void>;
-  setTransactionExcluded: (id: string, excluded: boolean) => Promise<void>;
+  reassignTransaction: (id: string, envelopeId: string | null, forPayee?: boolean) => Promise<void>; // forPayee: also a rule for the payee's other rows
+  setTransactionExcluded: (id: string, excluded: boolean, forPayee?: boolean) => Promise<void>;
   syncBank: () => Promise<number>;
   linkBank: () => Promise<{ institution: string | null; count: number }>;
   repairItem: (itemId: string, accountSelection: boolean) => Promise<void>; // in-place re-auth, keeps ids + categorizations
@@ -361,8 +361,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
     setSyncErrors(d.errors);
     return d.added.length + d.modified.length;
   }, [refresh]);
-  const reassignTransaction = useCallback(async (id: string, envelopeId: string | null) => { await db.setTxnEnvelope(id, envelopeId); await refresh(); }, [refresh]);
-  const setTransactionExcluded = useCallback(async (id: string, excluded: boolean) => { await db.setTxnExcluded(id, excluded); await refresh(); }, [refresh]);
+  const reassignTransaction = useCallback(async (id: string, envelopeId: string | null, forPayee = false) => { await db.setTxnEnvelope(id, envelopeId, forPayee); await refresh(); }, [refresh]);
+  const setTransactionExcluded = useCallback(async (id: string, excluded: boolean, forPayee = false) => { await db.setTxnExcluded(id, excluded, forPayee); await refresh(); }, [refresh]);
   const linkBank = useCallback(async () => {
     const { institution } = await connectBank();          // opens Plaid Link natively
     const remote = await fetchPlaidAccounts();            // pull balances for all linked items
