@@ -30,7 +30,8 @@
           }
         }
       ],
-      "expo-font"
+      "expo-font",
+      "./plugins/withFreshUpdatesManifest"
     ],
     "owner": "sivart4",
     "extra": {

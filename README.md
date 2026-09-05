@@ -127,6 +127,28 @@ Known accepted trade-offs at personal scale (revisit before anything multi-user)
 
 Good habits: enable **secret scanning + push protection** on the GitHub repo (free for public repos), keep FileVault on, and run `npm audit` occasionally.
 
+## Building the phone build (release APK)
+
+```bash
+cd app && npx expo prebuild --platform android      # regenerates android/ (re-add local.properties + the release `debuggable true` afterwards)
+cd android && ./gradlew :app:assembleRelease         # -> app/build/outputs/apk/release/app-release.apk
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+Before installing, check the APK's embedded update manifest is fresh:
+
+```bash
+unzip -p app/build/outputs/apk/release/app-release.apk assets/app.manifest
+```
+
+`commitTime` must be the build time. expo-updates launches whichever update has
+the newest commitTime, and the Gradle task that writes this file declares no
+input that changes between builds, so without `app/plugins/withFreshUpdatesManifest.js`
+every APK re-ships the first build's manifest and an older over-the-air update
+keeps winning — the phone ran July-16 code under three September installs
+before this was caught. The bottom of the Accounts screen prints which one is
+live (`BUILD · <date>` or `OTA UPDATE · <date>`).
+
 ## Going to production
 
 1. In the Plaid dashboard, request **Production** access (Trial is auto-approved for most).

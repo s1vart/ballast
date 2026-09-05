@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { ScrollView, View, Text, StyleSheet, Pressable, ActivityIndicator } from 'react-native';
 import Svg, { Rect, Path } from 'react-native-svg';
 import { SvgXml } from 'react-native-svg';
+import * as Updates from 'expo-updates';
 import { colors, fonts, radius, money } from '../theme';
 import { Card, Money, SectionHead } from '../components/ui';
 import { brandLogoFor } from '../components/brandLogos';
@@ -44,6 +45,19 @@ function PlusSquareGlyph({ color }: { color: string }) {
       <Path d="M12 8v8M8 12h8" stroke={color} strokeWidth={1.6} strokeLinecap="round" />
     </Svg>
   );
+}
+
+const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** Which JavaScript is actually running: the build installed on the phone, or
+ *  an over-the-air update that outranked it. For seven weeks a July OTA bundle
+ *  kept winning over every newer install, and each fix looked "reverted" with
+ *  nothing on screen to say why. One line that names the live code settles it. */
+function runningBuild(): string {
+  if (__DEV__) return 'DEV BUILD';
+  const at = Updates.createdAt;
+  const when = at ? `${MONTH[at.getMonth()]} ${at.getDate()}, ${at.getFullYear()}` : 'date unknown';
+  return `${Updates.isEmbeddedLaunch ? 'Build' : 'OTA update'} · ${when}`.toUpperCase();
 }
 
 /** Hours since an ISO timestamp, or null when never. */
@@ -466,6 +480,9 @@ export function AccountsScreen() {
         </View>
       ) : null}
 
+      {/* The code that is live on this phone — see runningBuild(). */}
+      <Text style={styles.build}>{runningBuild()}</Text>
+
       <AccountEditor
         visible={editingAccount !== null}
         account={editingAccount}
@@ -537,6 +554,7 @@ const styles = StyleSheet.create({
   netRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 14, marginHorizontal: 2 },
   netLabel: { fontSize: 14, fontFamily: fonts.serif, color: colors.inkMid },
   netValue: { fontSize: 18, fontFamily: fonts.serif, letterSpacing: -0.3 },
+  build: { marginTop: 18, fontSize: 9.5, fontFamily: fonts.mono, letterSpacing: 1.2, color: colors.faint, textAlign: 'center' },
 
   // Account rows
   acctCard: { overflow: 'hidden' },
