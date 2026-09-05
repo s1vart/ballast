@@ -8,6 +8,8 @@
 //
 // Pure functions over a minimal transaction shape — no DB, unit-testable.
 
+import { sameMerchant } from './merchants.ts';
+
 export interface TransferCandidate {
   id: string;
   accountId: string | null;
@@ -159,17 +161,62 @@ export interface PairingOptions {
 const canSend = (t: TransferCandidate, opts: PairingOptions): boolean =>
   !(t.accountId && opts.liabilityIds?.has(t.accountId));
 
-export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowDays = 3, opts: PairingOptions = {}): TransferPair[] {
-  const pairs: TransferPair[] = [];
-  const claimed = new Set<string>();
+/**
+ * Money that left an account and came straight back, or arrived and was sent
+ * straight back: an equal-and-opposite twin in the SAME account, under the
+ * same payee, within the window. A $1,500 Robinhood pull from checking that
+ * was returned the same day is one; so is a purchase refunded in full.
+ *
+ * Neither half is the sending or receiving side of a transfer to ANOTHER
+ * account, so both leave the pairing pool. Left in, the debit half claimed the
+ * $1,500 payroll leg that had landed at the brokerage the day before — the
+ * wrong counterpart, since that money came from the employer — and take-home
+ * read $3,406.83 against an actual $4,906.83 (September 2026).
+ *
+ * They are not reported as a pair either: a refunded purchase should still
+ * read as a purchase and a refund, and the net is already zero.
+ */
+function reversalIds(txns: TransferCandidate[], windowDays: number): Set<string> {
+  const ids = new Set<string>();
+  const groups = new Map<string, TransferCandidate[]>();
+  for (const t of txns) {
+    if (!t.accountId || !t.amount) continue;
+    const key = `${t.accountId}:${Math.round(Math.abs(t.amount) * 100)}`;
+    const list = groups.get(key);
+    if (list) list.push(t); else groups.set(key, [t]);
+  }
+  const payee = (t: TransferCandidate): string => (t.merchant || t.name || '').trim();
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const ins = group.filter((t) => t.amount < 0);
+    for (const o of group) {
+      if (o.amount <= 0 || ids.has(o.id)) continue;
+      const twin = ins.find((i) => !ids.has(i.id) && dayDiff(o.date, i.date) <= windowDays && sameMerchant(payee(o), payee(i)));
+      if (twin) { ids.add(o.id); ids.add(twin.id); }
+    }
+  }
+  return ids;
+}
+
+/** The rows that can still pair, bucketed by absolute amount in cents — only
+ *  equal-magnitude rows can be counterparts. */
+function pairingBuckets(txns: TransferCandidate[], windowDays: number, opts: PairingOptions): Map<number, TransferCandidate[]> {
+  const reversed = reversalIds(txns, windowDays);
   const byAmount = new Map<number, TransferCandidate[]>();
   for (const t of txns) {
-    if (!t.amount || isTradeActivity(t)) continue;
+    if (!t.amount || isTradeActivity(t) || reversed.has(t.id)) continue;
     if (t.amount > 0 && !canSend(t, opts)) continue;
     const cents = Math.round(Math.abs(t.amount) * 100);
     const list = byAmount.get(cents);
     if (list) list.push(t); else byAmount.set(cents, [t]);
   }
+  return byAmount;
+}
+
+export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowDays = 3, opts: PairingOptions = {}): TransferPair[] {
+  const pairs: TransferPair[] = [];
+  const claimed = new Set<string>();
+  const byAmount = pairingBuckets(txns, windowDays, opts);
 
   for (const group of byAmount.values()) {
     if (group.length < 2) continue;
@@ -196,15 +243,7 @@ export function findSelfTransferPairsDetailed(txns: TransferCandidate[], windowD
 
 export function findSelfTransferPairs(txns: TransferCandidate[], windowDays = 3, opts: PairingOptions = {}): Set<string> {
   const paired = new Set<string>();
-  // Bucket by absolute amount in cents — only equal-magnitude rows can pair.
-  const byAmount = new Map<number, TransferCandidate[]>();
-  for (const t of txns) {
-    if (!t.amount || isTradeActivity(t)) continue;
-    if (t.amount > 0 && !canSend(t, opts)) continue;
-    const cents = Math.round(Math.abs(t.amount) * 100);
-    const list = byAmount.get(cents);
-    if (list) list.push(t); else byAmount.set(cents, [t]);
-  }
+  const byAmount = pairingBuckets(txns, windowDays, opts);
 
   for (const group of byAmount.values()) {
     if (group.length < 2) continue;

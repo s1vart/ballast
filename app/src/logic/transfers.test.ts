@@ -185,3 +185,32 @@ test('a credit-card purchase never pairs as the sending side of a transfer', () 
   ], 3, { liabilityIds });
   assert.deepEqual(detailed, []);
 });
+
+test('a debit reversed in its own account does not claim a deposit elsewhere', () => {
+  // September 2026: payroll put $1,500 straight into the brokerage on the 1st.
+  // On the 2nd, checking shows $1,500 out to Robinhood and $1,500 back from
+  // Robinhood — a pull that was returned. The brokerage deposit is the
+  // employer's money, not checking's, and take-home has to keep it.
+  const rows = [
+    t({ id: 'payroll-leg', accountId: 'brokerage', amount: -1500, date: '2026-09-01', name: 'ACH deposit of $1500 into Robinhood Brokerage account ending in 2899 - TRANSFER' }),
+    t({ id: 'pull', accountId: 'chk', amount: 1500, date: '2026-09-02', name: 'Robinhood', merchant: 'Robinhood' }),
+    t({ id: 'returned', accountId: 'chk', amount: -1500, date: '2026-09-02', name: 'Robinhood', merchant: 'Robinhood' }),
+  ];
+  assert.deepEqual([...findSelfTransferPairs(rows, 3)], []);
+  assert.deepEqual(findSelfTransferPairsDetailed(rows, 3), []);
+  // Under different payees the two checking rows are two separate events, not
+  // a reversal, and the ordinary cross-account pairing still applies.
+  const distinct = findSelfTransferPairs([
+    t({ id: 'in', accountId: 'savings', amount: -1500, date: '2026-09-01', name: 'Deposit from Checking' }),
+    t({ id: 'out', accountId: 'chk', amount: 1500, date: '2026-09-02', name: 'Withdrawal to Savings' }),
+    t({ id: 'refund', accountId: 'chk', amount: -1500, date: '2026-09-02', name: 'ACME REFUND' }),
+  ], 3);
+  assert.deepEqual([...distinct].sort(), ['in', 'out']);
+  // Beyond the window it is not a reversal either.
+  const late = findSelfTransferPairs([
+    t({ id: 'dep', accountId: 'brokerage', amount: -1500, date: '2026-09-01', name: 'ACH deposit' }),
+    t({ id: 'pull', accountId: 'chk', amount: 1500, date: '2026-09-02', name: 'Robinhood' }),
+    t({ id: 'back', accountId: 'chk', amount: -1500, date: '2026-09-20', name: 'Robinhood' }),
+  ], 3);
+  assert.deepEqual([...late].sort(), ['dep', 'pull']);
+});
