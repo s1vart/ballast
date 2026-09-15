@@ -100,6 +100,10 @@ Send a test webhook from the Plaid dashboard and confirm the server logs
 Funnel requires MagicDNS and HTTPS certificates enabled for the tailnet, and the
 `funnel` node attribute granted in the tailnet policy file.
 
+This is the Pi's configuration — whole API published, `HOST=127.0.0.1`,
+`TRUST_PROXY=loopback`, `PLAID_WEBHOOK_URL` set to the Funnel origin. See the
+README section "Hosting: the Pi behind tailscale serve + Funnel".
+
 ---
 
 ## Keeping it up on the Pi

@@ -25,13 +25,15 @@ for (const [name, ok] of Object.entries(REQUIRED)) {
 
 const app = express();
 
-// Behind the documented cloudflared tunnel / Koyeb deployments every request
-// arrives from the proxy, so req.ip is the proxy's address unless Express is
-// told to read X-Forwarded-For. Without this the brute-force lockout below
+// Behind tailscale serve / Funnel (the Pi), a cloudflared tunnel, or Koyeb, every
+// request arrives from the proxy, so req.ip is the proxy's address unless Express
+// is told to read X-Forwarded-For. Without this the brute-force lockout below
 // buckets every caller together: one stranger's failed guesses lock the owner's
 // phone out for 15 minutes. Enabled only when TRUST_PROXY is set, because
 // trusting the header when NOT behind a proxy would let anyone spoof their way
-// into a private bucket and bypass the lockout entirely.
+// into a private bucket and bypass the lockout entirely. TRUST_PROXY=true trusts
+// the first hop; any other value is handed to Express as-is (the Pi uses
+// `loopback`: trust the header only from a proxy on this host).
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY);
 // No CORS middleware on purpose: the only client is the native app (not subject
 // to CORS), so browser origins get no permission to call this API at all.

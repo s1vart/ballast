@@ -12,9 +12,10 @@
 [Unit]
 Description=Ballast API (Plaid backend)
 Documentation=https://github.com/s1vart/ballast
-# The server itself only needs the network, but it is reached exclusively over
-# Tailscale, so starting after tailscaled avoids a window where the phone can
-# resolve the host and get a connection refused.
+# The server itself only needs the network, but every request arrives through
+# tailscaled (tailscale serve inside the tailnet, Funnel from the internet), so
+# starting after it avoids a window where the phone can resolve the host and get
+# a connection refused.
 After=network-online.target tailscaled.service
 Wants=network-online.target
 

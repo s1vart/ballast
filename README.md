@@ -122,10 +122,49 @@ What's already enforced by the code:
 Known accepted trade-offs at personal scale (revisit before anything multi-user):
 
 - `EXPO_PUBLIC_API_KEY` ships inside the APK — extractable by anyone who has the APK file. Fine while the app never leaves your phone; **rotate the key if you ever share the APK.**
-- LAN traffic is plain HTTP — acceptable on your own Wi-Fi; use the HTTPS tunnel when off-network.
+- The API is reachable from the public internet (Tailscale Funnel) behind the one shared key plus the per-IP lockout. Acceptable while the APK never leaves the phone; replace the baked-in key with per-device tokens before it does.
 - Single shared key, not per-user auth — replace before any second user exists.
 
 Good habits: enable **secret scanning + push protection** on the GitHub repo (free for public repos), keep FileVault on, and run `npm audit` occasionally.
+
+## Hosting: the Pi behind tailscale serve + Funnel
+
+The API runs on the Pi (`ballast-pi`) under systemd (`server/ballast.service`).
+Nothing listens on the LAN: `HOST=127.0.0.1`, and `tailscaled` is the only way in.
+
+| Path | How | Who reaches it |
+|---|---|---|
+| `https://ballast-pi.tail1d7c7e.ts.net` | `tailscale serve` → `127.0.0.1:8080` | devices on the tailnet |
+| same hostname | Tailscale **Funnel** on 443 → the same proxy | anyone on the internet: the phone with Tailscale off, Plaid webhooks |
+
+Both paths share one hostname, so the APK's `EXPO_PUBLIC_API_URL` does not
+change when Funnel is turned on — no rebuild needed.
+
+Server env that goes with it (`server/.env` on the Pi):
+
+- `HOST=127.0.0.1` — only the local proxy can reach Node.
+- `TRUST_PROXY=loopback` — `req.ip` becomes the real client (from `X-Forwarded-For`), so the brute-force lockout buckets per caller instead of locking everyone out together.
+- `PLAID_WEBHOOK_URL=https://ballast-pi.tail1d7c7e.ts.net` + `PLAID_WEBHOOK_SECRET` — Plaid can push freshness; the server registers the URL on each item during the next `/refresh` (the app calls it once per launch).
+
+Turn Funnel on / check it, on the Pi:
+
+```bash
+sudo tailscale funnel --bg 8080      # needs the `funnel` nodeAttr in the tailnet policy
+tailscale funnel status              # "Funnel on" vs "(tailnet only)"
+```
+
+Prove it from outside the tailnet — public DNS must hand back Tailscale's ingress
+addresses (not a `100.x` address), and the request must go through them:
+
+```bash
+dig +short ballast-pi.tail1d7c7e.ts.net @1.1.1.1
+curl --resolve ballast-pi.tail1d7c7e.ts.net:443:<ingress-ip> https://ballast-pi.tail1d7c7e.ts.net/health
+```
+
+Funnel is bandwidth-limited and serves only ports 443/8443/10000 — fine for this
+JSON API. The hostname is tied to the tailnet name; moving to a domain you own
+(Cloudflare Tunnel or a VPS) is the next hosting step, and costs one rebuild
+because the URL is inlined into the APK.
 
 ## Building the phone build (release APK)
 
