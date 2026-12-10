@@ -8,32 +8,45 @@ import type { Recurring } from '../logic/finance';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** Full recurring-bills manager, opened from Home's "See all". */
-export function RecurringManager({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+/** Full recurring-bills manager, opened from Home's "See all" — or, with
+ *  `bill`, straight onto that bill's edit form from wherever the bill was
+ *  tapped. Delete used to be reachable only through See all → bill → form,
+ *  so a bill seen anywhere else looked impossible to remove. */
+export function RecurringManager({ visible, onClose, bill }: { visible: boolean; onClose: () => void; bill?: Recurring | null }) {
   const { recurring, addRecurring, updateRecurring, deleteRecurring } = useData();
   const { confirm, toast } = useFeedback();
   // null = list view; 'new' or a bill = form view
   const [editing, setEditing] = useState<Recurring | 'new' | null>(null);
+  // Opened onto one bill: finishing with it closes the sheet rather than
+  // dropping into a list the user never asked for.
+  const direct = bill != null;
+  const [lastKey, setLastKey] = useState<string | null>(null);
+  const key = visible ? (bill?.id ?? 'list') : 'closed';
+  if (key !== lastKey) {
+    setLastKey(key);
+    setEditing(visible && bill ? bill : null);
+  }
 
   // Monthly-equivalent so a yearly subscription doesn't read as a huge monthly bill.
   const total = useMemo(() => recurring.reduce((s, b) => s + (b.cadence === 'yearly' ? b.amount / 12 : b.amount), 0), [recurring]);
 
   const close = () => { setEditing(null); onClose(); };
+  const doneEditing = () => (direct ? close() : setEditing(null));
 
   return (
     <BottomSheet visible={visible} onClose={close} title={editing ? (editing === 'new' ? 'Add a bill' : 'Edit bill') : 'Recurring bills'}>
       {editing ? (
         <BillForm
           bill={editing === 'new' ? null : editing}
-          onCancel={() => setEditing(null)}
+          onCancel={doneEditing}
           onSave={async (f) => {
             if (editing === 'new') await addRecurring(f.name, f.category, f.amount, f.dayOfMonth, f.cadence, f.month, f.kind);
             else await updateRecurring(editing.id, f);
-            setEditing(null);
+            doneEditing();
           }}
           onDelete={editing !== 'new' ? async () => {
             const ok = await confirm({ title: 'Delete bill', message: `"${editing.name}" will be removed.`, confirmLabel: 'Delete', destructive: true });
-            if (ok) { await deleteRecurring(editing.id); toast('Bill deleted'); setEditing(null); }
+            if (ok) { await deleteRecurring(editing.id); toast('Bill deleted'); doneEditing(); }
           } : undefined}
         />
       ) : (

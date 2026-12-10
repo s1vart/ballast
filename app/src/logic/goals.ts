@@ -4,6 +4,7 @@ import type { Account } from '../types';
 // type-stripping can't tell a type from a value inside one import clause — so
 // the type comes in separately via `import type`, which erases cleanly.
 import { contributionFor } from './recurringTransfers.ts';
+import { isRetirement } from '../types.ts';
 import type { RecurringTransfer } from './recurringTransfers';
 
 /** Whole months from `today` to a YYYY-MM(-DD) target, at least 1. */
@@ -41,7 +42,8 @@ export function goalCurrent(
   today: Date = new Date()
 ): number {
   const accountId = resolveGoalAccountId(goal, accounts);
-  if (goal.trackMode === 'contributions') {
+  const account = accountId ? accounts.find((a) => a.id === accountId) ?? null : null;
+  if (goalTrackMode(goal, account) === 'contributions') {
     if (!accountId) return goal.current;
     const year = String(today.getFullYear());
     let sum = 0;
@@ -53,8 +55,29 @@ export function goalCurrent(
     }
     return Math.round(sum * 100) / 100;
   }
-  if (accountId) return accounts.find((a) => a.id === accountId)?.balance ?? 0;
+  if (accountId) return account?.balance ?? 0;
   return goal.current;
+}
+
+/**
+ * What "saved so far" means for this goal, decided by the account it tracks.
+ *
+ * A retirement account is ALWAYS measured by contributions. This used to be a
+ * stored per-goal flag, defaulting to 'balance', kept right by a startup
+ * migration and an editor toggle. Three times the Roth goal ended up showing
+ * the account's balance anyway — a stored copy of a fact that is fully implied
+ * by the account can drift, and every drift looked like a fresh regression.
+ * The IRA limit is on contributions; there is no reading of a Roth goal where
+ * its balance is the right number, so there is nothing left to store or toggle.
+ * The stored flag only matters for everything else (e.g. a taxable brokerage
+ * the user wants to measure by deposits).
+ */
+export function goalTrackMode(
+  goal: Pick<Goal, 'trackMode'>,
+  account: Account | null | undefined
+): 'balance' | 'contributions' {
+  if (account && isRetirement(account)) return 'contributions';
+  return goal.trackMode === 'contributions' ? 'contributions' : 'balance';
 }
 
 /**

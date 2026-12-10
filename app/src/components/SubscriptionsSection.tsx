@@ -27,9 +27,9 @@ function nextDueLabel(b: Recurring, today: Date): string {
     : `${MONTHS[m - 1]} ${b.dayOfMonth}`;
 }
 
-function SubRow({ sub, today, last }: { sub: Recurring; today: Date; last: boolean }) {
+function SubRow({ sub, today, last, onPress }: { sub: Recurring; today: Date; last: boolean; onPress: () => void }) {
   return (
-    <View style={[styles.row, last && styles.rowLast]}>
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.row, last && styles.rowLast, pressed && styles.rowPressed]}>
       <View style={styles.mid}>
         <Text style={styles.name} numberOfLines={1}>{sub.name}</Text>
         <Text style={styles.due}>NEXT · {nextDueLabel(sub, today).toUpperCase()}</Text>
@@ -38,7 +38,7 @@ function SubRow({ sub, today, last }: { sub: Recurring; today: Date; last: boole
         {money(sub.amount)}
         {sub.cadence === 'yearly' ? <Text style={styles.per}>/yr</Text> : <Text style={styles.per}>/mo</Text>}
       </Money>
-    </View>
+    </Pressable>
   );
 }
 
@@ -47,6 +47,7 @@ function SubRow({ sub, today, last }: { sub: Recurring; today: Date; last: boole
 export function SubscriptionsSection() {
   const { recurring, today, detectedCharges, addRecurring, ignoreCharge } = useData();
   const [managing, setManaging] = useState(false);
+  const [opened, setOpened] = useState<Recurring | null>(null);
   const [adding, setAdding] = useState<string | null>(null);
 
   const subs = useMemo(() => recurring.filter((r) => r.kind === 'subscription'), [recurring]);
@@ -79,7 +80,7 @@ export function SubscriptionsSection() {
           <>
             <Text style={styles.groupLabel}>MONTHLY</Text>
             {monthly.map((s, i) => (
-              <SubRow key={s.id} sub={s} today={today} last={i === monthly.length - 1 && yearly.length === 0} />
+              <SubRow key={s.id} sub={s} today={today} last={i === monthly.length - 1 && yearly.length === 0} onPress={() => setOpened(s)} />
             ))}
           </>
         ) : null}
@@ -87,7 +88,7 @@ export function SubscriptionsSection() {
           <>
             <Text style={[styles.groupLabel, monthly.length > 0 && styles.groupLabelNext]}>YEARLY</Text>
             {yearly.map((s, i) => (
-              <SubRow key={s.id} sub={s} today={today} last={i === yearly.length - 1} />
+              <SubRow key={s.id} sub={s} today={today} last={i === yearly.length - 1} onPress={() => setOpened(s)} />
             ))}
           </>
         ) : null}
@@ -132,6 +133,7 @@ export function SubscriptionsSection() {
       ) : null}
 
       <RecurringManager visible={managing} onClose={() => setManaging(false)} />
+      <RecurringManager visible={opened !== null} bill={opened} onClose={() => setOpened(null)} />
     </View>
   );
 }

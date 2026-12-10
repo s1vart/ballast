@@ -145,6 +145,27 @@ test('contribution mode counts what you put IN this tax year, not the balance', 
   assert.equal(goalCurrent(asBalance, accounts, deposits, TODAY), 2619.81, 'balance mode is unchanged');
 });
 
+test('a goal on a retirement account counts contributions whatever its stored mode says', () => {
+  // The stored flag drifted back to 'balance' more than once and the Roth goal
+  // showed the account's ~$6,000 balance instead of what was paid in. The
+  // account type decides now; the flag cannot override it.
+  const accounts = [
+    { id: 'roth', name: 'Robinhood Roth IRA', type: 'investment', subtype: 'roth', balance: 6005.04 },
+    { id: 'brk', name: 'Robinhood individual', type: 'investment', subtype: 'brokerage', balance: 800 },
+  ] as never[];
+  const deposits = [
+    { accountId: 'roth', amount: -1500, date: '2026-07-31', pfcDetailed: 'TRANSFER_TRANSFER', name: 'Contribution from Robinhood Brokerage' },
+    { accountId: 'roth', amount: -5.21, date: '2026-07-30', pfcDetailed: 'CASH_DIVIDEND', name: 'Cash dividend' },
+    { accountId: 'brk', amount: -1500, date: '2026-07-31', pfcDetailed: 'TRANSFER_TRANSFER', name: 'ACH deposit' },
+  ];
+  const stale = goal({ name: 'Roth IRA', accountId: 'roth', trackMode: 'balance', target: 7500 });
+  assert.equal(goalCurrent(stale, accounts, deposits, TODAY), 1500, 'linked Roth, stale flag');
+  const unlinked = goal({ name: 'Roth IRA', accountId: null, trackMode: 'balance', target: 7500 });
+  assert.equal(goalCurrent(unlinked, accounts, deposits, TODAY), 1500, 'resolved by name, stale flag');
+  const taxable = goal({ name: 'Brokerage', accountId: 'brk', trackMode: 'balance' });
+  assert.equal(goalCurrent(taxable, accounts, deposits, TODAY), 800, 'a taxable account still honours balance');
+});
+
 test('contribution mode is bounded to the CALENDAR year, both ends', () => {
   const accounts = [{ id: 'roth', name: 'Roth', balance: 99999 }] as never[];
   const g = goal({ name: 'Roth', accountId: 'roth', trackMode: 'contributions', target: 7500 });

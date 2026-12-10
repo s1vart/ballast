@@ -10,6 +10,8 @@ import { displayName } from '../types';
 import { Filing, FILING_LABEL, TAX_YEAR } from '../logic/tax';
 import { stateByCode, stateRateLabel } from '../logic/stateTax';
 import { StatePicker } from '../components/StatePicker';
+import { RecurringManager } from '../components/RecurringManager';
+import type { Recurring } from '../logic/finance';
 import type { Profile } from '../db';
 
 const MONTHS_LONG = [
@@ -48,6 +50,7 @@ export function PaycheckScreen() {
   const [editing, setEditing] = useState(false);
   const [openBills, setOpenBills] = useState(false);
   const [openOver, setOpenOver] = useState(false);
+  const [openedBill, setOpenedBill] = useState<Recurring | null>(null);
 
   if (!profile || !tax) {
     return (
@@ -178,15 +181,16 @@ export function PaycheckScreen() {
             asideLabel="WHAT MAKES THIS UP"
           >
             {billRows.map((b) => (
-              <View key={b.id} style={styles.asideRow}>
+              <Pressable key={b.id} onPress={() => setOpenedBill(b)} style={({ pressed }) => [styles.asideRow, pressed && { opacity: 0.6 }]}>
                 <Text style={styles.asideName} numberOfLines={1}>
                   {b.name}
                   <Text style={styles.asideDay}>{`  ${monthShort} ${b.dayOfMonth}`}</Text>
                 </Text>
                 <Money style={styles.asideCost}>{money(b.amount)}</Money>
-              </View>
+              </Pressable>
             ))}
           </ExpandRow>
+          <RecurringManager visible={openedBill !== null} bill={openedBill} onClose={() => setOpenedBill(null)} />
           <View style={styles.lrow}>
             <Text style={styles.lrowLabel}>Variable budget</Text>
             <Money style={[styles.lrowValue, { color: colors.bad }]}>−{money(variableBudget)}</Money>

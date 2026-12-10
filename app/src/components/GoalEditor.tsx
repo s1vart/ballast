@@ -6,7 +6,7 @@ import { useFeedback } from './Feedback';
 import { useData } from '../data/DataContext';
 import { isLiability, isRetirement, displayName } from '../types';
 import { contributionFor } from '../logic/recurringTransfers';
-import { requiredMonthly } from '../logic/goals';
+import { requiredMonthly, goalCurrent, goalTrackMode } from '../logic/goals';
 import type { Goal } from '../db';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -27,7 +27,7 @@ type ContribMode = 'amount' | 'date' | 'auto';
  *  date (monthly computed), or an auto-detected recurring transfer. Progress can
  *  track a linked account's live balance. */
 export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal: Goal | null; onClose: () => void }) {
-  const { addGoal, updateGoal, deleteGoal, accounts, recurringTransfers, today } = useData();
+  const { addGoal, updateGoal, deleteGoal, accounts, recurringTransfers, depositTxns, today } = useData();
   const { confirm, toast } = useFeedback();
   const [name, setName] = useState('');
   const [target, setTarget] = useState('');
@@ -66,9 +66,16 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
   const assets = accounts.filter((a) => !isLiability(a));
   const linkedAcct = assets.find((a) => a.id === accountId) ?? null;
   const detectedMonthly = contributionFor(contributionKey, recurringTransfers);
+  // A retirement account decides this itself (see goalTrackMode); the chips only
+  // apply to everything else.
+  const lockedToContributions = linkedAcct != null && isRetirement(linkedAcct);
+  const effectiveTrack = goalTrackMode({ trackMode }, linkedAcct);
+  const linkedCurrent = linkedAcct
+    ? goalCurrent({ ...(goal ?? {}), name, accountId: linkedAcct.id, current: 0, trackMode: effectiveTrack } as Goal, accounts, depositTxns, today)
+    : 0;
 
   const t = parseFloat(target);
-  const c = linkedAcct ? (linkedAcct.balance ?? 0) : parseFloat(current);
+  const c = linkedAcct ? linkedCurrent : parseFloat(current);
   const byDateMonthly = t > 0 ? requiredMonthly(t, Number.isFinite(c) ? c : 0, targetDate, today) : 0;
   const m = mode === 'date' ? byDateMonthly : mode === 'auto' ? (detectedMonthly ?? 0) : parseFloat(monthly);
   const valid = name.trim().length > 0 && t > 0 && (linkedAcct != null || c >= 0) && (mode !== 'amount' || m >= 0);
@@ -83,12 +90,12 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
     const payload = {
       name: name.trim(),
       target: t,
-      current: linkedAcct ? (linkedAcct.balance ?? 0) : (Number.isFinite(c) ? c : 0),
+      current: linkedAcct ? linkedCurrent : (Number.isFinite(c) ? c : 0),
       monthly: Number.isFinite(m) ? m : 0,
       accountId: accountId ?? null,
       contributionKey: mode === 'auto' ? contributionKey : null,
       targetDate: mode === 'date' ? targetDate : null,
-      trackMode,
+      trackMode: effectiveTrack,
       color,
     };
     if (goal) await updateGoal(goal.id, payload);
@@ -106,12 +113,12 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
       <Field label="Target amount" value={target} onChangeText={setTarget} placeholder="25000" keyboardType="decimal-pad" money />
 
       <Text style={styles.section}>Progress measured by</Text>
-      <View style={styles.chips}>
+      {!lockedToContributions && <View style={styles.chips}>
         <Chip label="Account balance" selected={trackMode === 'balance'} onPress={() => { setTrackTouched(true); setTrackMode('balance'); }} />
         <Chip label="Contributions" selected={trackMode === 'contributions'} onPress={() => { setTrackTouched(true); setTrackMode('contributions'); }} />
-      </View>
+      </View>}
       <Text style={styles.note}>
-        {trackMode === 'contributions'
+        {effectiveTrack === 'contributions'
           ? 'Counts only what you paid in this tax year — growth, dividends and any prior balance are excluded. Right for an IRA, where the limit is on contributions.'
           : 'Tracks the account’s live balance, including growth.'}
       </Text>
@@ -127,7 +134,11 @@ export function GoalEditor({ visible, goal, onClose }: { visible: boolean; goal:
         ))}
       </View>
       {linkedAcct ? (
-        <Text style={styles.note}>Progress reads {displayName(linkedAcct)}'s balance ({money(linkedAcct.balance)}), updated on every sync.</Text>
+        <Text style={styles.note}>
+          {effectiveTrack === 'contributions'
+            ? `Progress reads what you've paid into ${displayName(linkedAcct)} this year (${money(linkedCurrent)}), updated on every sync.`
+            : `Progress reads ${displayName(linkedAcct)}'s balance (${money(linkedAcct.balance)}), updated on every sync.`}
+        </Text>
       ) : (
         <Field label="Saved so far" value={current} onChangeText={setCurrent} placeholder="0" keyboardType="decimal-pad" money />
       )}

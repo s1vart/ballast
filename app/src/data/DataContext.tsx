@@ -106,6 +106,8 @@ export interface BallastData {
   markTransactionRecurring: (id: string, kind: 'bill' | 'subscription', cadence: 'monthly' | 'yearly') => Promise<void>;
   getEnvelopeTransactions: (categoryId: string) => Promise<db.EnvelopeTxn[]>;
   getAccountTransactions: (accountId: string) => Promise<db.BankTxn[]>;
+  getMonthCharges: (month: string) => Promise<db.BankTxn[]>; // 'YYYY-MM'
+  getTxnMonths: () => Promise<string[]>;
   addGoal: (f: { name: string; target: number; current: number; monthly: number; color: string; accountId?: string | null; contributionKey?: string | null; targetDate?: string | null; trackMode?: 'balance' | 'contributions' }) => Promise<void>;
   updateGoal: (id: string, f: { name: string; target: number; current: number; monthly: number; color?: string; accountId?: string | null; contributionKey?: string | null; targetDate?: string | null; trackMode?: 'balance' | 'contributions' }) => Promise<void>;
   deleteGoal: (id: string) => Promise<void>;
@@ -198,6 +200,9 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
         const inv = await fetchInvestmentTxns();
         step = 'applyInvestments';
         await db.applyTxnSync(inv);
+        step = 'pruneInvestments';
+        const pruned = await db.pruneInvestmentWindow(inv.added);
+        if (pruned > 0) console.log('[ballast sync] dropped', pruned, 'brokerage row(s) no longer reported');
         investErrors = inv.errors;
       } catch (e) {
         // Best-effort still means visible. Logging to the console and moving on
@@ -393,6 +398,8 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
   const markTransactionRecurring = useCallback(async (id: string, kind: 'bill' | 'subscription', cadence: 'monthly' | 'yearly') => { await db.markTransactionRecurring(id, kind, cadence); await refresh(); }, [refresh]);
   const getEnvelopeTransactions = useCallback((categoryId: string) => db.getEnvelopeTransactions(categoryId), []);
   const getAccountTransactions = useCallback((accountId: string) => db.getAccountTransactions(accountId), []);
+  const getMonthCharges = useCallback((month: string) => db.getMonthCharges(month), []);
+  const getTxnMonths = useCallback(() => db.getTxnMonths(), []);
   const addGoal = useCallback(async (f: { name: string; target: number; current: number; monthly: number; color: string; accountId?: string | null; contributionKey?: string | null; targetDate?: string | null; trackMode?: 'balance' | 'contributions' }) => { await db.addGoal(f); await refresh(); }, [refresh]);
   const updateGoal = useCallback(async (id: string, f: { name: string; target: number; current: number; monthly: number; color?: string; accountId?: string | null; contributionKey?: string | null; targetDate?: string | null; trackMode?: 'balance' | 'contributions' }) => { await db.updateGoal(id, f); await refresh(); }, [refresh]);
   const deleteGoal = useCallback(async (id: string) => { await db.deleteGoal(id); await refresh(); }, [refresh]);
@@ -597,12 +604,12 @@ export function DataProvider({ children }: { children: React.ReactNode }) {
       refresh, completeOnboarding, updateProfile,
       addExpense, addAccount, updateAccountMeta, reorderAccounts, setAccountHidden, updatePaycheck, setCategoryLimit, setBudgets, addCategory, updateCategory, deleteCategory,
       syncTransactions, lastSyncedAt, syncErrors, itemStatuses, serverUnreachable, reassignTransaction, setTransactionExcluded, syncBank, linkBank, repairItem, ignoreCharge, setTransactionBudgetMonth, restartOnboarding,
-      addRecurring, updateRecurring, deleteRecurring, markTransactionRecurring, getEnvelopeTransactions, getAccountTransactions, addGoal, updateGoal, deleteGoal, addIncome, deleteIncome,
+      addRecurring, updateRecurring, deleteRecurring, markTransactionRecurring, getEnvelopeTransactions, getAccountTransactions, getMonthCharges, getTxnMonths, addGoal, updateGoal, deleteGoal, addIncome, deleteIncome,
     };
   }, [loading, onboarded, profile, accounts, categories, spentByCategory, avgSpendByCategory, transactions, incomeTxns, chargeTxns, pairingTxns, ignoredCharges, period, periodStartBalance, recurring, goals, income, paycheckConfig, savingsTransfer, lastSyncedAt, syncErrors, itemStatuses, serverUnreachable,
       refresh, completeOnboarding, updateProfile, addExpense, addAccount, updateAccountMeta, reorderAccounts, setAccountHidden, updatePaycheck, setCategoryLimit,
       setBudgets, addCategory, updateCategory, deleteCategory, syncTransactions, reassignTransaction, setTransactionExcluded, syncBank, linkBank, repairItem, ignoreCharge, setTransactionBudgetMonth, restartOnboarding,
-      addRecurring, updateRecurring, deleteRecurring, markTransactionRecurring, getEnvelopeTransactions, getAccountTransactions, addGoal, updateGoal, deleteGoal, addIncome, deleteIncome]);
+      addRecurring, updateRecurring, deleteRecurring, markTransactionRecurring, getEnvelopeTransactions, getAccountTransactions, getMonthCharges, getTxnMonths, addGoal, updateGoal, deleteGoal, addIncome, deleteIncome]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

@@ -1,0 +1,9 @@
+[Unit]
+Description=Probe the Ballast Funnel URL every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

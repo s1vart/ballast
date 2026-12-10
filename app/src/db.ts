@@ -1,5 +1,6 @@
 import * as SQLite from 'expo-sqlite';
 import { isRetirement, isLiability } from './types';
+import { staleInvestmentIds } from './logic/investmentWindow';
 import type { Account, PlaidAccount } from './types';
 import type { PaycheckConfig, Recurring } from './logic/finance';
 import type { Filing } from './logic/tax';
@@ -1133,6 +1134,24 @@ export async function applyTxnSync(data: { added: RawTxn[]; modified: RawTxn[]; 
   await recategorize();
 }
 
+/** Delete brokerage rows the investments window no longer returns — see
+ *  logic/investmentWindow for why and for the guards. Returns how many went. */
+export async function pruneInvestmentWindow(returned: RawTxn[], today = new Date()): Promise<number> {
+  const db = await getDb();
+  const accts = [...new Set(returned.map((r) => r.account_id).filter(Boolean) as string[])];
+  if (accts.length === 0) return 0;
+  const stored = await db.getAllAsync<{ id: string; accountId: string | null; date: string }>(
+    `SELECT id, accountId, date FROM transactions WHERE accountId IN (${accts.map(() => '?').join(',')});`,
+    accts
+  );
+  const stale = staleInvestmentIds(stored, returned, today);
+  if (stale.length === 0) return 0;
+  await serializeWrite(() => db.withExclusiveTransactionAsync(async (txn) => {
+    for (const id of stale) await txn.runAsync('DELETE FROM transactions WHERE id=?;', [id]);
+  }), 'pruneInvestmentWindow');
+  return stale.length;
+}
+
 /** Deposits over the last N months — the history paycheck detection reads, and
  *  the source for contribution-mode goals.
  *
@@ -1200,6 +1219,25 @@ export async function getPeriodStartBalance(accountId: string, periodStart: stri
 export async function getBankTxns(limit = 40): Promise<BankTxn[]> {
   const db = await getDb();
   return db.getAllAsync<BankTxn>('SELECT * FROM transactions ORDER BY pending DESC, date DESC, id DESC LIMIT ?;', [limit]);
+}
+
+/** Every charge in one calendar month ('YYYY-MM'), across all accounts, newest
+ *  first. Money moved between the user's own accounts is left out; everything
+ *  else that went out is in — the point is to look back at what was spent. */
+export async function getMonthCharges(month: string): Promise<BankTxn[]> {
+  const db = await getDb();
+  return db.getAllAsync<BankTxn>(
+    "SELECT * FROM transactions WHERE substr(date,1,7)=? AND amount > 0 AND isTransfer = 0 ORDER BY date DESC, id DESC;",
+    [month]
+  );
+}
+
+/** Months ('YYYY-MM') that have any synced transaction — the range the month
+ *  picker can step through. */
+export async function getTxnMonths(): Promise<string[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ m: string }>('SELECT DISTINCT substr(date,1,7) m FROM transactions ORDER BY m;');
+  return rows.map((r) => r.m);
 }
 
 /** Every synced transaction on one account (pending first) — powers the

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, Pressable, StyleSheet } from 'react-native';
 import { colors, fonts, money } from '../theme';
 import { Card, Money, SectionHead } from './ui';
 import { RecurringManager } from './RecurringManager';
@@ -8,10 +8,10 @@ import type { Recurring } from '../logic/finance';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-function BillRow({ bill, monthLabel, last }: { bill: Recurring; monthLabel: string; last: boolean }) {
+function BillRow({ bill, monthLabel, last, onPress }: { bill: Recurring; monthLabel: string; last: boolean; onPress: () => void }) {
   const sub = bill.kind === 'subscription';
   return (
-    <View style={[styles.bill, last && styles.billLast]}>
+    <Pressable onPress={onPress} style={({ pressed }) => [styles.bill, last && styles.billLast, pressed && { opacity: 0.6 }]}>
       <View style={styles.billDt}>
         <Text style={styles.billDd}>{bill.dayOfMonth}</Text>
         <Text style={styles.billDm}>{monthLabel}</Text>
@@ -27,7 +27,7 @@ function BillRow({ bill, monthLabel, last }: { bill: Recurring; monthLabel: stri
         </Text>
       </View>
       <Money style={styles.billAmt}>{money(bill.amount)}</Money>
-    </View>
+    </Pressable>
   );
 }
 
@@ -38,6 +38,7 @@ function BillRow({ bill, monthLabel, last }: { bill: Recurring; monthLabel: stri
 export function UpcomingBills() {
   const { recurring, today } = useData();
   const [showAll, setShowAll] = useState(false);
+  const [opened, setOpened] = useState<Recurring | null>(null);
 
   const td = today.getDate();
   const thisMonth = today.getMonth() + 1;
@@ -68,7 +69,7 @@ export function UpcomingBills() {
       {nextBills.length > 0 ? (
         <Card>
           {nextBills.map((it, i) => (
-            <BillRow key={it.bill.id} bill={it.bill} monthLabel={it.label} last={i === nextBills.length - 1} />
+            <BillRow key={it.bill.id} bill={it.bill} monthLabel={it.label} last={i === nextBills.length - 1} onPress={() => setOpened(it.bill)} />
           ))}
         </Card>
       ) : (
@@ -78,6 +79,7 @@ export function UpcomingBills() {
         </Card>
       )}
       <RecurringManager visible={showAll} onClose={() => setShowAll(false)} />
+      <RecurringManager visible={opened !== null} bill={opened} onClose={() => setOpened(null)} />
     </View>
   );
 }

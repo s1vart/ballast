@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart tailscaled when the Ballast Funnel URL stops serving
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ballast-funnel-watchdog

@@ -22,6 +22,7 @@ import { EnvelopeManager } from '../components/EnvelopeManager';
 import { EnvelopeDetail } from '../components/EnvelopeDetail';
 import { TransactionsList } from '../components/TransactionsList';
 import { UpcomingBills } from '../components/UpcomingBills';
+import { MonthCharges } from '../components/MonthCharges';
 import { SubscriptionsSection } from '../components/SubscriptionsSection';
 import { BudgetPlanner } from '../components/BudgetPlanner';
 import { useData } from '../data/DataContext';
@@ -74,6 +75,7 @@ export function BudgetsScreen(): React.ReactElement {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [managing, setManaging] = useState(false);
   const [planning, setPlanning] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [selCat, setSelCat] = useState('');
   const [amt, setAmt] = useState('');
   const [detailCat, setDetailCat] = useState<Category | null>(null);
@@ -155,6 +157,11 @@ export function BudgetsScreen(): React.ReactElement {
         <Pressable style={({ pressed }) => [styles.planBtn, pressed && styles.pressed]} onPress={() => setPlanning(true)}>
           <Text style={styles.planTx}>SUGGEST BUDGETS</Text>
         </Pressable>
+        {/* Past months live nowhere else — the screen above is the current pay
+            period only — so this sits up top, not under the fold. */}
+        <Pressable style={({ pressed }) => [styles.planBtn, pressed && styles.pressed]} onPress={() => setBrowsing(true)}>
+          <Text style={styles.planTx}>VIEW PAST MONTHS</Text>
+        </Pressable>
 
         {/* Envelopes grid */}
         <SectionHead title="Envelopes" action={categories.length === 0 ? '+ Add' : 'Manage'} onAction={() => setManaging(true)} />
@@ -179,6 +186,8 @@ export function BudgetsScreen(): React.ReactElement {
 
         <TransactionsList />
       </ScrollView>
+
+      <MonthCharges visible={browsing} onClose={() => setBrowsing(false)} />
 
       <EnvelopeManager visible={managing} onClose={() => setManaging(false)} />
       <EnvelopeDetail category={detailCat} spent={detailCat ? spentByCategory[detailCat.id] ?? 0 : 0} onClose={() => setDetailCat(null)} />
