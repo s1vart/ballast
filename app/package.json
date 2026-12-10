@@ -25,6 +25,7 @@
   "devDependencies": {
     "@types/node": "^26.1.2",
     "@types/react": "~19.2.2",
+    "eas-cli": "^24.6.0",
     "typescript": "~6.0.3"
   },
   "scripts": {
@@ -32,7 +33,12 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "test": "node --test \"src/**/*.test.ts\""
+    "test": "node --test \"src/**/*.test.ts\"",
+    "prebuild:android": "EXPO_NO_GIT_STATUS=1 expo prebuild --platform android",
+    "apk": "cd android && JAVA_HOME='/Applications/Android Studio.app/Contents/jbr/Contents/Home' ./gradlew :app:assembleRelease",
+    "apk:debuggable": "BALLAST_DEBUGGABLE_RELEASE=1 npm run prebuild:android && npm run apk",
+    "apk:release": "BALLAST_SIGNING=upload npm run prebuild:android && npm run apk",
+    "update:production": "set -a && . ./.env && set +a && echo \"OTA bundle inlines EXPO_PUBLIC_API_URL=$EXPO_PUBLIC_API_URL\" && eas update --channel production --environment production --platform android --message"
   },
   "private": true
 }

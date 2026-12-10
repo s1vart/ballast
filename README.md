@@ -168,16 +168,85 @@ because the URL is inlined into the APK.
 
 ## Building the phone build (release APK)
 
+Once per machine:
+
 ```bash
-cd app && npx expo prebuild --platform android      # regenerates android/ (re-add local.properties + the release `debuggable true` afterwards)
-cd android && ./gradlew :app:assembleRelease         # -> app/build/outputs/apk/release/app-release.apk
-adb install -r app/build/outputs/apk/release/app-release.apk
+cd app && npm install                  # eas-cli is a devDependency; `npx eas` and the scripts below use it
+scripts/make-upload-keystore.sh        # ~/.ballast/ballast-upload.keystore + BALLAST_UPLOAD_* in ~/.gradle/gradle.properties
 ```
+
+The keystore lives outside the repo on purpose (`prebuild --clean` and worktree
+cleanup wipe `app/android`); back up `~/.ballast` — a lost signing key can never
+be replaced. The script never prints the password.
+
+`npx expo prebuild` generates `android/` from Expo's template, and
+`app/plugins/withReleaseSigning.js` applies at prebuild time what used to be
+redone by hand afterwards: `android/local.properties` (`sdk.dir` from
+`ANDROID_HOME`/`ANDROID_SDK_ROOT`, else `~/Library/Android/sdk`), and, only when
+an environment variable asks for it, `debuggable true` in the release build
+type (`BALLAST_DEBUGGABLE_RELEASE=1`) or signing with the upload key
+(`BALLAST_SIGNING=upload`). With neither set the output is exactly the
+template's: debug keystore, not debuggable. SDK 57's CLI recreates `android/`
+on every prebuild (`--no-clean` reuses it, and the plugin then removes an edit
+whose variable is no longer set), so each build.gradle edit is present exactly
+when its variable was set at the latest prebuild. `prebuild:android` sets
+`EXPO_NO_GIT_STATUS=1`: the CLI's "continue with uncommitted changes?" prompt
+guards hand edits in `android/`, which is generated and gitignored here, and
+declining it would leave the previous `android/` in place for `npm run apk` to
+build. `npm run apk` runs `:app:assembleRelease` with Android Studio's bundled
+JDK as `JAVA_HOME`.
+
+There are two kinds of build, and they must happen in this order.
+
+**Phase A — the in-place build** (`npm run apk:debuggable`: debug keystore,
+debuggable). Android only installs an APK over an app signed by the same key,
+and every build so far has used the debug keystore, so this one installs in
+place and keeps the phone's local data:
+
+```bash
+cd app
+npm run apk:debuggable                 # BALLAST_DEBUGGABLE_RELEASE=1 prebuild, then assembleRelease
+adb install -r android/app/build/outputs/apk/release/app-release.apk
+```
+
+`debuggable true` is deliberate: it lets `adb run-as io.github.s1vart.ballast`
+read the SQLite file for verification (`app/scripts/plan-against-db.mjs`). A
+debuggable build must never leave the phone. This is also the build that
+produces the server-side backup: run it, open the app, and confirm the server
+holds the phone's data before phase B.
+
+**Phase B — the re-signed build** (`npm run apk:release`: upload keystore, not
+debuggable). It cannot install over the debug-signed build; uninstalling first
+wipes the phone's local data, and the app relies on restoring its backup from
+the server on first launch. Do it only once phase A has produced that backup:
+
+```bash
+cd app
+npm run apk:release                    # BALLAST_SIGNING=upload prebuild, then assembleRelease
+adb uninstall io.github.s1vart.ballast # wipes local data — the server backup must already exist
+adb install android/app/build/outputs/apk/release/app-release.apk
+```
+
+From then on every `apk:release` installs in place again (`adb install -r`),
+and the debug-signed `apk:debuggable` no longer can. The in-place verification
+build after the switch is both switches at once:
+`BALLAST_SIGNING=upload npm run apk:debuggable` (the variable is inherited by
+the whole chain).
+
+Version rules, in `app/app.json`:
+
+- `version` is the runtime version (`runtimeVersion.policy` is `appVersion`).
+  Bump it for any native change — a new native module, an SDK upgrade, a config
+  plugin or permission change — and build an APK. An OTA update published for
+  `version` X only reaches builds of X.
+- `android.versionCode` is bumped for every build that gets installed. The
+  phone's first builds carried the default `1`; app.json now says `2`.
+  `adb install -r` accepts an equal or higher code, never a lower one.
 
 Before installing, check the APK's embedded update manifest is fresh:
 
 ```bash
-unzip -p app/build/outputs/apk/release/app-release.apk assets/app.manifest
+unzip -p android/app/build/outputs/apk/release/app-release.apk assets/app.manifest
 ```
 
 `commitTime` must be the build time. expo-updates launches whichever update has
@@ -187,6 +256,34 @@ every APK re-ships the first build's manifest and an older over-the-air update
 keeps winning — the phone ran July-16 code under three September installs
 before this was caught. The bottom of the Accounts screen prints which one is
 live (`BUILD · <date>` or `OTA UPDATE · <date>`).
+
+### OTA updates
+
+A change to JavaScript or assets alone does not need a new APK: publish it to
+the `production` channel, which the installed build polls on every launch.
+
+```bash
+cd app
+npx eas login                                  # once per machine; opens the browser
+npm run update:production -- "what changed"    # eas update --channel production --environment production --platform android --message "..."
+```
+
+- `--environment` is required by eas-cli for SDK 55 and later, and with it
+  `eas update` ignores `app/.env` (`EXPO_NO_DOTENV=1`). The bundle still inlines
+  `EXPO_PUBLIC_API_URL` and `EXPO_PUBLIC_API_KEY`, so the script exports
+  `app/.env` into the shell first, and prints the URL it is about to inline — the
+  same values the APK was built with. An EAS environment variable of the same
+  name (`npx eas env:list --environment production`) would take precedence.
+- An update only reaches builds whose runtime version matches: `version` in
+  app.json at publish time must equal the installed build's. Native changes
+  need a new `version` and an APK.
+- Confirm on the phone: quit and relaunch the app twice (expo-updates downloads
+  on one launch and runs it on the next). The bottom line of the Accounts
+  screen reads `OTA UPDATE · <date>` when the OTA is live and `BUILD · <date>`
+  when the embedded bundle is.
+- The EAS server still serves a July 2026 update for runtime `0.1.0`. The
+  first new publish supersedes it: the newest update on the channel wins, and
+  the phone's `BUILD` line flips to `OTA UPDATE` with the new date.
 
 ## Going to production
 
@@ -214,7 +311,10 @@ server/
   .env.example        secrets template (API_KEY + DATA_KEY: openssl rand -hex 32)
 app/
   App.tsx             demo screen (total + accounts + Connect button)
-  app.json            Expo config (android.package, expo-sqlite plugin)
+  app.json            Expo config (android.package, versionCode, runtime version, plugins)
+  eas.json            EAS profile: Android APK on the `production` update channel
+  plugins/            config plugins run by prebuild: fresh embedded manifest, release signing
+  scripts/            make-upload-keystore.sh (once per machine), plan-against-db.mjs
   src/plaidLink.ts    opens Plaid Link, exchanges the public_token
   src/api.ts          typed fetch helpers to the backend
   src/db.ts           expo-sqlite: accounts table (manual + plaid)

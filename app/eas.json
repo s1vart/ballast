@@ -1,0 +1,15 @@
+{
+  "cli": {
+    "version": ">= 24.6.0 <25.0.0",
+    "appVersionSource": "local"
+  },
+  "build": {
+    "production": {
+      "distribution": "internal",
+      "channel": "production",
+      "android": {
+        "buildType": "apk"
+      }
+    }
+  }
+}
